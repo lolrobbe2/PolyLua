@@ -1,10 +1,11 @@
 // translator/lua50_x64_translator.hpp
 #pragma once
-#include <translator/translator_base.hpp>
+#include <translator/translator_x64_base.hpp>
+#include <core/lua50.hpp>
 
 namespace polylua {
 
-class Lua50X64Translator final : public AsmJitTranslatorBase
+class Lua50X64Translator final : public AsmJitX64TranslatorBase
 {
 public:
     LuaVersion source_version() const noexcept override
@@ -20,6 +21,39 @@ public:
                               std::string*         out_error = nullptr) override;
 private:
     RuntimeOperand decode_rk(int operand);
+
+private:
+    // Common register operations
+    asmjit::Error emit_move(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                            const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int dst,
+                            int src);
+
+    asmjit::Error emit_load_bool(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                 const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int dst,
+                                 int value);
+
+    asmjit::Error emit_load_nil(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int first,
+                                int last);
+
+    asmjit::Error emit_get_upvalue(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                   const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int dst,
+                                   int index);
+
+    asmjit::Error emit_set_upvalue(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                   const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int src,
+                                   int index);
+
+    // Numeric RK operations
+    asmjit::Error emit_load_rk(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                               const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                               const BytecodeChunk& chunk, int operand,
+                               const asmjit::x86::Vec& dst);
+
+    asmjit::Error emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                         const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                         const BytecodeChunk& chunk, lua50::OpCode op, int dst,
+                                         int lhs, int rhs);
     // Register access (uses existing RuntimeShim callbacks)
     asmjit::Error emit_load_register(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
                                      const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,

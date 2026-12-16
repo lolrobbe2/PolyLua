@@ -46,157 +46,156 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
         lua50::OpCode op = lua50::get_opcode(inst);
 
-        int a = lua50::get_arg_a(inst);
-        int b = lua50::get_arg_b(inst);
-        int c = lua50::get_arg_c(inst);
+        int a  = lua50::get_arg_a(inst);
+        int b  = lua50::get_arg_b(inst);
+        int c  = lua50::get_arg_c(inst);
+        int bx = lua50::get_arg_bx(inst);
+
+        Error err = kErrorOk;
 
         switch (op) {
         case lua50::OP_MOVE: {
+            err = emit_move(cc, L, shim, ci, a, b);
             break;
         }
 
         case lua50::OP_LOADK: {
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, load_constant),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(bx));
+
             break;
         }
 
         case lua50::OP_LOADBOOL: {
+            err = emit_load_bool(cc, L, shim, ci, a, b);
+
+            // C != 0 skips the next bytecode instruction.
+            // This simple handling is only valid before implementing
+            // general branch-target labels.
+            if (err == kErrorOk && c != 0)
+                ++pc;
+
             break;
         }
 
         case lua50::OP_LOADNIL: {
+            err = emit_load_nil(cc, L, shim, ci, a, b);
             break;
         }
 
         case lua50::OP_GETUPVAL: {
-            break;
-        }
+            InvokeNode* invoke = nullptr;
 
-        case lua50::OP_GETGLOBAL: {
-            break;
-        }
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, get_upvalue),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(b));
 
-        case lua50::OP_GETTABLE: {
-            break;
-        }
-
-        case lua50::OP_SETGLOBAL: {
             break;
         }
 
         case lua50::OP_SETUPVAL: {
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_upvalue),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(b));
+
             break;
         }
 
-        case lua50::OP_SETTABLE: {
-            break;
-        }
-
-        case lua50::OP_NEWTABLE: {
-            break;
-        }
-
-        case lua50::OP_SELF: {
-            break;
-        }
-
-        case lua50::OP_ADD: {
-            break;
-        }
-
-        case lua50::OP_SUB: {
-            break;
-        }
-
-        case lua50::OP_MUL: {
-            break;
-        }
-
-        case lua50::OP_DIV: {
-            break;
-        }
-
+        case lua50::OP_ADD:
+        case lua50::OP_SUB:
+        case lua50::OP_MUL:
+        case lua50::OP_DIV:
         case lua50::OP_POW: {
+            err = emit_binary_arithmetic(cc, L, shim, ci, chunk, op, a, b, c);
+
             break;
         }
 
         case lua50::OP_UNM: {
+            x86::Vec src = cc.new_xmm_sd();
+            x86::Vec dst = cc.new_xmm_sd();
+
+            err = emit_load_register(cc, L, shim, ci, b, src);
+
+            if (err == kErrorOk)
+                err = emit_unm(cc, dst, src);
+
+            if (err == kErrorOk)
+                err = emit_store_register(cc, L, shim, ci, a, dst);
+
             break;
         }
 
         case lua50::OP_NOT: {
-            break;
-        }
+            x86::Gp truth = cc.new_gp32();
 
-        case lua50::OP_CONCAT: {
-            break;
-        }
+            InvokeNode* invoke = nullptr;
 
-        case lua50::OP_JMP: {
-            break;
-        }
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, is_truthy),
+                                    FuncSignature::build<int, void*, void*, int>(), invoke, Imm(b));
 
-        case lua50::OP_EQ: {
-            break;
-        }
+            if (err != kErrorOk)
+                break;
 
-        case lua50::OP_LT: {
-            break;
-        }
+            invoke->set_ret(0, truth);
 
-        case lua50::OP_LE: {
-            break;
-        }
+            err = cc.xor_(truth, Imm(1));
 
-        case lua50::OP_TEST: {
-            break;
-        }
+            if (err != kErrorOk)
+                break;
 
-        case lua50::OP_CALL: {
-            break;
-        }
+            invoke = nullptr;
 
-        case lua50::OP_TAILCALL: {
-            break;
-        }
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_boolean),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), truth);
 
-        case lua50::OP_RETURN: {
-            break;
-        }
-
-        case lua50::OP_FORLOOP: {
-            break;
-        }
-
-        case lua50::OP_TFORLOOP: {
-            break;
-        }
-
-        case lua50::OP_TFORPREP: {
-            break;
-        }
-
-        case lua50::OP_SETLIST: {
-            break;
-        }
-
-        case lua50::OP_SETLISTO: {
             break;
         }
 
         case lua50::OP_CLOSE: {
+            InvokeNode* invoke = nullptr;
+
+            err =
+                emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, close_upvalues),
+                                  FuncSignature::build<void, void*, void*, int>(), invoke, Imm(a));
+
             break;
         }
 
-        case lua50::OP_CLOSURE: {
+        case lua50::OP_RETURN: {
+            InvokeNode* invoke = nullptr;
+
+            int nresults = (b == 0) ? -1 : b - 1;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, ret),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(nresults));
+
+            if (err == kErrorOk)
+                err = cc.ret();
+
             break;
         }
 
         default: {
             if (out_error)
-                *out_error = "Invalid Lua 5.0 opcode";
+                *out_error = "Unsupported Lua 5.0 opcode";
 
             return nullptr;
         }
+        }
+
+        if (err != kErrorOk) {
+            if (out_error)
+                *out_error = stringify_error(err);
+
+            return nullptr;
         }
     }
 
@@ -234,6 +233,131 @@ RuntimeOperand Lua50X64Translator::decode_rk(int operand)
     return {RuntimeOperandKind::Constant, static_cast<uint32_t>(operand - MAXSTACK)};
 }
 
+asmjit::Error Lua50X64Translator::emit_move(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                            const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                            int dst, int src)
+{
+    using namespace asmjit;
+
+    InvokeNode* invoke = nullptr;
+
+    return emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, move),
+                             FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(dst),
+                             Imm(src));
+}
+asmjit::Error Lua50X64Translator::emit_load_bool(asmjit::x86::Compiler& cc,
+                                                 const asmjit::x86::Gp& L,
+                                                 const asmjit::x86::Gp& shim,
+                                                 const asmjit::x86::Gp& ci, int dst, int value)
+{
+    using namespace asmjit;
+
+    InvokeNode* invoke = nullptr;
+
+    return emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_boolean),
+                             FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(dst),
+                             Imm(value));
+}
+asmjit::Error Lua50X64Translator::emit_load_nil(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                                const asmjit::x86::Gp& shim,
+                                                const asmjit::x86::Gp& ci, int first, int last)
+{
+    using namespace asmjit;
+
+    InvokeNode* invoke = nullptr;
+
+    return emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_nil_range),
+                             FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                             Imm(first), Imm(last));
+}
+asmjit::Error
+Lua50X64Translator::emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                           const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                           const BytecodeChunk& chunk, lua50::OpCode op,
+                                           int dst_reg, int lhs_operand, int rhs_operand)
+{
+    using namespace asmjit;
+
+    x86::Vec lhs = cc.new_xmm_sd();
+    x86::Vec rhs = cc.new_xmm_sd();
+    x86::Vec dst = cc.new_xmm_sd();
+
+    RuntimeOperand lhs_decoded = decode_rk(lhs_operand);
+    RuntimeOperand rhs_decoded = decode_rk(rhs_operand);
+
+    Error err = kErrorOk;
+
+    // Load left operand.
+    if (lhs_decoded.kind == RuntimeOperandKind::Register) {
+        err = emit_load_register(cc, L, shim, ci, static_cast<int>(lhs_decoded.index), lhs);
+    } else if (lhs_decoded.kind == RuntimeOperandKind::Constant) {
+        if (lhs_decoded.index >= chunk.constants.size())
+            return asmjit::Error::kInvalidArgument;
+
+        const double* number = std::get_if<double>(&chunk.constants[lhs_decoded.index]);
+
+        if (number == nullptr)
+            return asmjit::Error::kInvalidArgument;
+
+        err = emit_load_constant(cc, *number, lhs);
+    } else {
+        return asmjit::Error::kInvalidArgument;
+    }
+
+    if (err != kErrorOk)
+        return err;
+
+    // Load right operand.
+    if (rhs_decoded.kind == RuntimeOperandKind::Register) {
+        err = emit_load_register(cc, L, shim, ci, static_cast<int>(rhs_decoded.index), rhs);
+    } else if (rhs_decoded.kind == RuntimeOperandKind::Constant) {
+        if (rhs_decoded.index >= chunk.constants.size())
+            return asmjit::Error::kInvalidArgument;
+
+        const double* number = std::get_if<double>(&chunk.constants[rhs_decoded.index]);
+
+        if (number == nullptr)
+            return asmjit::Error::kInvalidArgument;
+
+        err = emit_load_constant(cc, *number, rhs);
+    } else {
+        return asmjit::Error::kInvalidArgument;
+    }
+
+    if (err != kErrorOk)
+        return err;
+
+    // Emit native x64 arithmetic.
+    switch (op) {
+    case lua50::OP_ADD:
+        err = emit_add(cc, dst, lhs, rhs);
+        break;
+
+    case lua50::OP_SUB:
+        err = emit_sub(cc, dst, lhs, rhs);
+        break;
+
+    case lua50::OP_MUL:
+        err = emit_mul(cc, dst, lhs, rhs);
+        break;
+
+    case lua50::OP_DIV:
+        err = emit_div(cc, dst, lhs, rhs);
+        break;
+
+    case lua50::OP_POW:
+        err = emit_pow(cc, dst, lhs, rhs);
+        break;
+
+    default:
+        return asmjit::Error::kInvalidArgument;
+    }
+
+    if (err != kErrorOk)
+        return err;
+
+    return emit_store_register(cc, L, shim, ci, dst_reg, dst);
+}
 #pragma region ASMJIT_EMIT
 asmjit::Error Lua50X64Translator::emit_load_register(asmjit::x86::Compiler& cc,
                                                      const asmjit::x86::Gp& L,

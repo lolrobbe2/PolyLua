@@ -1,5 +1,5 @@
 #pragma once
-
+#include <core/lua50_prelude.hpp>
 namespace polylua::lua50 {
 #include <lua-5.0/lauxlib.h>
 #include <lua-5.0/lobject.h>  // Defines lu_byte and Instruction

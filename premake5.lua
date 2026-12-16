@@ -111,6 +111,9 @@ project "PolyLuaTranslator_Tests"
     defines { "ASMJIT_STATIC" }
     includedirs {
         ".",
+        "core/**.hpp",
+        "translator/**.hpp",
+        "third_party",
         "third_party/asmjit",
         "third_party/catch2/src",
         "third_party/catch2_config"

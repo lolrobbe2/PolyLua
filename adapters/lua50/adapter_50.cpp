@@ -1,5 +1,4 @@
 #include <core/polylua.hpp>
-#include <adapters/lua50/lua50_prelude.hpp>
 #include <core/lua50.hpp>
 namespace polylua {
 namespace lua50 {
