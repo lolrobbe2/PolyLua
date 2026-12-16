@@ -1,20 +1,5 @@
 #include <core/polylua.hpp>
-
-// Standard C headers in global namespace BEFORE opening `namespace polylua`
-#include <cassert>
-#include <cctype>
-#include <cerrno>
-#include <cfloat>
-#include <climits>
-#include <clocale>
-#include <cmath>
-#include <csetjmp>
-#include <cstdarg>
-#include <cstddef>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <ctime>
+#include <adapters/lua50/lua50_prelude.hpp>
 #include <core/lua50.hpp>
 namespace polylua {
 namespace lua50 {

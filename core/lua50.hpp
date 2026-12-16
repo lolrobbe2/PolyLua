@@ -1,12 +1,13 @@
 #pragma once
 
 namespace polylua::lua50 {
-
 #include <lua-5.0/lauxlib.h>
 #include <lua-5.0/lobject.h>  // Defines lu_byte and Instruction
 #include <lua-5.0/lopcodes.h> // Must come AFTER lobject.h!
 #include <lua-5.0/lstate.h>
+#include <lua-5.0/llimits.h>
 #include <lua-5.0/lua.h>
+
 constexpr OpCode get_opcode(Instruction i)
 {
     return GET_OPCODE(i);
