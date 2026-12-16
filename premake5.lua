@@ -11,7 +11,7 @@ workspace "PolyLua"
     architecture "x86_64"
     language "C++"
     cppdialect "C++20"
-    startproject "PolyLuaHost50_Tests"
+    startproject "PolyLuaTranslator_Tests"
 
     targetdir ("bin/%{cfg.buildcfg}")
     objdir ("bin-int/%{cfg.buildcfg}/%{prj.name}")
@@ -50,7 +50,6 @@ project "AsmJit"
         links { "pthread", "rt" }
     filter {}
 
-
 project "Catch2"
     kind "StaticLib"
     includedirs {
@@ -60,6 +59,9 @@ project "Catch2"
     files {
         "third_party/catch2/src/catch2/**.hpp",
         "third_party/catch2/src/catch2/**.cpp"
+    }
+    removefiles {
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
 
 group ""
@@ -72,47 +74,32 @@ project "PolyLuaTranslator"
     kind "StaticLib"
     defines { "ASMJIT_STATIC" }
     includedirs {
-        "translator",
-        "core",
+        ".",
+        "third_party",
         "third_party/asmjit"
     }
     files {
-        "translator/*.hpp",
-        "translator/*.h",
-        "translator/*.cpp"
+        "core/**.hpp",
+        "translator/**.hpp",
+        "translator/**.cpp"
+    }
+    removefiles {
+        "translator/tests/**.cpp"
     }
     links { "AsmJit" }
 
 project "PolyLuaHost50"
     kind "StaticLib"
-    compileas "C++"
     defines { "ASMJIT_STATIC" }
-
     includedirs {
         ".",
         "third_party"
     }
-
     files {
         "core/*.hpp",
-        "core/*.h",
-        "third_party/lua-5.0/include/*.h",
-        "third_party/lua-5.0/src/*.h",
-        "third_party/lua-5.0/src/lib/*.c",
-        "adapters/lua50/*.h",
-        "adapters/lua50/*.c",
+        "adapters/lua50/*.hpp",
         "adapters/lua50/*.cpp"
     }
-
-    removefiles {
-        "third_party/lua-5.0/src/lua/lua.c"
-    }
-
-    links { "PolyLuaTranslator", "AsmJit" }
-
-    filter "system:linux or macosx"
-        links { "m", "dl", "pthread" }
-    filter {}
 
 -- ============================================================================
 -- Per-Project Catch2 Test Suites
@@ -123,29 +110,29 @@ project "PolyLuaTranslator_Tests"
     kind "ConsoleApp"
     defines { "ASMJIT_STATIC" }
     includedirs {
-        "translator",
-        "core",
+        ".",
         "third_party/asmjit",
         "third_party/catch2/src",
         "third_party/catch2_config"
     }
     files {
-        "translator/tests/**.cpp"
+        "translator/tests/**.cpp",
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
-    links { "PolyLuaTranslator", "AsmJit", "Catch2" }
+    links { "PolyLuaTranslator", "PolyLuaHost50", "AsmJit", "Catch2" }
 
 project "PolyLuaHost50_Tests"
     kind "ConsoleApp"
     defines { "ASMJIT_STATIC" }
     includedirs {
-        "core",
-        "translator",
+        ".",
         "third_party/catch2/src",
         "third_party/catch2_config"
     }
     files {
-        "adapters/lua50/tests/**.cpp"
+        "adapters/lua50/tests/**.cpp",
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
-    links { "PolyLuaHost50", "PolyLuaTranslator", "AsmJit", "Catch2" }
+    links { "PolyLuaHost50", "Catch2" }
 
 group ""

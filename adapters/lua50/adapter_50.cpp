@@ -1,6 +1,6 @@
 #include <core/polylua.hpp>
 
-// 1. Pre-include standard C/C++ headers in the global namespace BEFORE opening `namespace polylua`
+// Standard C headers in global namespace BEFORE opening `namespace polylua`
 #include <cassert>
 #include <cctype>
 #include <cerrno>
@@ -9,66 +9,33 @@
 #include <clocale>
 #include <cmath>
 #include <csetjmp>
-#include <csignal>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-
+#include <core/lua50.hpp>
 namespace polylua {
 namespace lua50 {
 
-// 2. Public & internal Lua 5.0 headers
-#include <lua-5.0/lapi.h>
-#include <lua-5.0/lauxlib.h>
-#include <lua-5.0/lcode.h>
-#include <lua-5.0/ldebug.h>
-#include <lua-5.0/ldo.h>
-#include <lua-5.0/lfunc.h>
-#include <lua-5.0/lgc.h>
-#include <lua-5.0/llex.h>
-#include <lua-5.0/llimits.h>
-#include <lua-5.0/lmem.h>
-#include <lua-5.0/lobject.h>
-#include <lua-5.0/lopcodes.h>
-#include <lua-5.0/lparser.h>
-#include <lua-5.0/lstate.h>
-#include <lua-5.0/lstring.h>
-#include <lua-5.0/ltable.h>
-#include <lua-5.0/ltm.h>
-#include <lua-5.0/lua.h>
-#include <lua-5.0/lualib.h>
-#include <lua-5.0/lundump.h>
-#include <lua-5.0/lvm.h>
-#include <lua-5.0/lzio.h>
-
-// 3. Lua 5.0 core & standard library implementation files
+// Minimal Lua 5.0 core (Parser, Compiler, VM, GC, and luaL_loadbuffer)
 #include <lua-5.0/lapi.c>
 #include <lua-5.0/lauxlib.c>
-#include <lua-5.0/lbaselib.c>
 #include <lua-5.0/lcode.c>
-#include <lua-5.0/ldblib.c>
 #include <lua-5.0/ldebug.c>
 #include <lua-5.0/ldo.c>
 #include <lua-5.0/ldump.c>
 #include <lua-5.0/lfunc.c>
 #include <lua-5.0/lgc.c>
-#include <lua-5.0/liolib.c>
 #include <lua-5.0/llex.c>
-#include <lua-5.0/lmathlib.c>
 #include <lua-5.0/lmem.c>
-#include <lua-5.0/loadlib.c>
 #include <lua-5.0/lobject.c>
 #include <lua-5.0/lopcodes.c>
 #include <lua-5.0/lparser.c>
 #include <lua-5.0/lstate.c>
 #include <lua-5.0/lstring.c>
-#include <lua-5.0/lstrlib.c>
 #include <lua-5.0/ltable.c>
-#include <lua-5.0/ltablib.c>
-#include <lua-5.0/ltests.c>
 #include <lua-5.0/ltm.c>
 #include <lua-5.0/lundump.c>
 #include <lua-5.0/lvm.c>
@@ -86,11 +53,16 @@ public:
             lua50::lua_close(L_);
     }
 
-    std::vector<uint32_t> get_bytecode(std::string_view code) override
+    LuaVersion version() const noexcept override
+    {
+        return LuaVersion::Lua50;
+    }
+
+    BytecodeChunk get_bytecode(std::string_view code) override
     {
         if (!L_ || lua50::luaL_loadbuffer(L_, code.data(), code.size(), "chunk") != 0) {
             if (L_)
-                lua_pop(L_, 1); // macro from lua.h
+                lua_pop(L_, 1);
             return {};
         }
 
@@ -98,7 +70,7 @@ public:
         std::vector<uint32_t> bytecode(p->code, p->code + p->sizecode);
 
         lua_pop(L_, 1);
-        return bytecode;
+        return BytecodeChunk {LuaVersion::Lua50, 0,0, bytecode};
     }
 
 private:
