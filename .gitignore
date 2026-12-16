@@ -1,0 +1,45 @@
+# Premake5 Build Outputs
+/bin/
+/bin-int/
+/build/
+
+# Premake5 Generated Project Files
+Makefile
+*.make
+*.slnx
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.xcworkspace
+*.xcodeproj
+
+# Visual Studio & IDE Artifacts
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.db
+*.opendb
+*.ipch
+
+# Compiled Object & Binary Files
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# PolyLua & Lua Test Artifacts
+*.luac
+*.polyaot
+
+# OS Files
+.DS_Store
+Thumbs.db

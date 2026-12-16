@@ -1,0 +1,3 @@
+#pragma once
+#define CATCH_CONFIG_DEFAULT_REPORTER "console"
+#define CATCH_CONFIG_CONSOLE_WIDTH 80
