@@ -13,6 +13,7 @@ public:
 
     LuaVersion version() const noexcept override;
     BytecodeChunk get_bytecode(std::string_view code) override;
+    BytecodeChunk get_bytecode(std::string_view code, std::string* out_error = nullptr);
     BytecodeChunk get_bytecode(const lua50::Proto* proto, std::string* out_error = nullptr);
     void          on_proto_destroy(const lua50::Proto* proto);
     const RuntimeShim& runtime_shim() const noexcept

@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <variant>
+#include <adapters/lua50/adapter_50.hpp>
 
 namespace {
 template <typename T>
@@ -165,9 +166,23 @@ TEST_CASE("PolyLua Lua 5.0 host", "[host50]")
 
     SECTION("Records a nested prototype with no upvalues")
     {
-        const BytecodeChunk chunk = host->get_bytecode("return function(value)"
-                                                       "    return value"
-                                                       "end");
+        constexpr char source[] = R"lua(
+        return function(value)
+            return value
+        end
+    )lua";
+
+        Lua50Host* host50 = dynamic_cast<Lua50Host*>(host.get());
+        REQUIRE(host50 != nullptr);
+
+        std::string error;
+
+        const BytecodeChunk chunk = host50->get_bytecode(source, &error);
+
+        INFO("Extraction error: " << error);
+        INFO("Instruction count: " << chunk.code.size());
+        INFO("Constant count: " << chunk.constants.size());
+        INFO("Child prototype count: " << chunk.prototype_upvalue_counts.size());
 
         REQUIRE_FALSE(chunk.code.empty());
 

@@ -66,7 +66,101 @@ void luaF_freeproto_jit(lua_State* L, Proto* proto)
     // Release the original Lua prototype.
     luaF_freeproto(L, proto);
 }
+// ============================================================
+// Numeric runtime callbacks
+// ============================================================
 
+double jit_get_num(void* state, void*, int reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    const lua50::TObject* value = L->base + reg;
+
+    if (!ttisnumber(value))
+        return 0.0;
+
+    return static_cast<double>(nvalue(value));
+}
+
+void jit_set_num(void* state, void*, int reg, double value)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
+}
+
+RuntimeNumberKind jit_get_number_kind(void* state, void*, int reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    const lua50::TObject* value = L->base + reg;
+
+    if (!ttisnumber(value))
+        return RuntimeNumberKind::NotNumber;
+
+    const double number = static_cast<double>(nvalue(value));
+
+    // Lua 5.0 uses lua_Number (normally double).
+    // We classify exactly integral, representable values as integers.
+    constexpr double MinInteger          = -9223372036854775808.0;
+    constexpr double MaxIntegerExclusive = 9223372036854775808.0;
+
+    if (std::isfinite(number) && std::trunc(number) == number && number >= MinInteger &&
+        number < MaxIntegerExclusive) {
+        return RuntimeNumberKind::Integer;
+    }
+
+    return RuntimeNumberKind::Float;
+}
+
+int64_t jit_get_integer(void* state, void*, int reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    const lua50::TObject* value = L->base + reg;
+
+    if (!ttisnumber(value))
+        return 0;
+
+    const double number = static_cast<double>(nvalue(value));
+
+    constexpr double MinInteger          = -9223372036854775808.0;
+    constexpr double MaxIntegerExclusive = 9223372036854775808.0;
+
+    if (!std::isfinite(number) || std::trunc(number) != number || number < MinInteger ||
+        number >= MaxIntegerExclusive) {
+        return 0;
+    }
+
+    return static_cast<int64_t>(number);
+}
+
+double jit_get_float(void* state, void*, int reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    const lua50::TObject* value = L->base + reg;
+
+    if (!ttisnumber(value))
+        return 0.0;
+
+    return static_cast<double>(nvalue(value));
+}
+
+void jit_set_integer(void* state, void*, int reg, int64_t value)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    // Lua 5.0 stores numbers using lua_Number.
+    setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
+}
+
+void jit_set_float(void* state, void*, int reg, double value)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
+}
 } // namespace lua50
 } // namespace polylua
 
@@ -84,7 +178,7 @@ void update_jit_pc(lua50::lua_State* L, int next_pc)
 
     lua50::CallInfo* ci = L->ci;
 
-    lua50::LClosure* closure = &lua50::clvalue(L->base - 1)->l;
+    lua50::LClosure* closure = &clvalue(L->base - 1)->l;
 
     const lua50::Instruction* saved_pc = closure->p->code + next_pc;
 
@@ -229,7 +323,7 @@ Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
 {
     // Factory signature:
     // create_translator(LuaVersion, TargetArch, JitRuntime&)
-    p_translator = create_translator(LuaVersion::Lua50, arch, m_runtime);
+    p_translator = create_translator(LuaVersion::Lua50, m_runtime, arch);
 
     // Register the host while the Lua state is alive.
     if (L_ != nullptr)
@@ -241,10 +335,21 @@ Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
     // tables, upvalues, loops, etc.) must retain their existing
     // initialisation here or in your existing shim initialiser.
 
-    shim_.save_pc   = &jit_save_pc;
-    shim_.call      = &jit_call;
-    shim_.tail_call = &jit_tail_call;
-    shim_.ret       = &jit_return;
+    m_shim.get_num = &lua50::jit_get_num;
+    m_shim.set_num = &lua50::jit_set_num;
+
+    m_shim.get_number_kind = &lua50::jit_get_number_kind;
+    m_shim.get_integer     = &lua50::jit_get_integer;
+    m_shim.get_float       = &lua50::jit_get_float;
+
+    m_shim.set_integer = &lua50::jit_set_integer;
+    m_shim.set_float   = &lua50::jit_set_float;
+
+    // Control-flow callbacks.
+    m_shim.save_pc   = &jit_save_pc;
+    m_shim.call      = &jit_call;
+    m_shim.tail_call = &jit_tail_call;
+    m_shim.ret       = &jit_return;
 }
 
 Lua50Host::~Lua50Host()
@@ -331,7 +436,6 @@ BytecodeChunk Lua50Host::get_bytecode(std::string_view code, std::string* out_er
 
             if (message != nullptr) {
                 const size_t length = lua50::lua_strlen(L_, -1);
-
                 out_error->assign(message, length);
             } else {
                 *out_error = "Lua failed to compile the source";
@@ -345,7 +449,8 @@ BytecodeChunk Lua50Host::get_bytecode(std::string_view code, std::string* out_er
     // luaL_loadbuffer leaves the compiled closure on the stack.
     lua50::TObject* function = L_->top - 1;
 
-    if (!lua50::ttisfunction(function) || lua50::clvalue(function)->c.isC) {
+    // These are Lua internal macros: do NOT namespace-prefix them.
+    if (!ttisfunction(function) || clvalue(function)->c.isC) {
         if (out_error != nullptr)
             *out_error = "Lua compiler did not produce a Lua closure";
 
@@ -353,12 +458,13 @@ BytecodeChunk Lua50Host::get_bytecode(std::string_view code, std::string* out_er
         return {};
     }
 
-    const lua50::Proto* proto = lua50::clvalue(function)->l.p;
+    const lua50::Proto* proto = clvalue(function)->l.p;
 
     // Extract the already-compiled Proto.
+    // This calls get_bytecode(const lua50::Proto*, std::string*).
     BytecodeChunk chunk = get_bytecode(proto, out_error);
 
-    // Restore stack even if extraction failed.
+    // Restore the Lua stack.
     lua50::lua_settop(L_, initial_top);
 
     return chunk;
@@ -396,7 +502,15 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
 
         return {};
     }
+    if (proto->sizecode == 0) {
+        if (out_error != nullptr) {
+            *out_error = "Proto has no instructions. sizecode=" + std::to_string(proto->sizecode) +
+                         ", sizek=" + std::to_string(proto->sizek) +
+                         ", sizep=" + std::to_string(proto->sizep);
+        }
 
+        return {};
+    }
     BytecodeChunk chunk{};
 
     chunk.version    = LuaVersion::Lua50;
@@ -411,6 +525,13 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
         chunk.code.assign(proto->code, proto->code + proto->sizecode);
     }
 
+    if (chunk.code.size() != static_cast<size_t>(proto->sizecode)) {
+        if (out_error != nullptr)
+            *out_error = "Instruction extraction size mismatch";
+
+        return {};
+    }
+
     // --------------------------------------------------------
     // Constants
     // --------------------------------------------------------
@@ -420,16 +541,16 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
     for (int i = 0; i < proto->sizek; ++i) {
         const lua50::TObject* constant = &proto->k[i];
 
-        if (lua50::ttisnil(constant)) {
+        if (ttisnil(constant)) {
             chunk.constants.emplace_back(std::monostate{});
-        } else if (lua50::ttisboolean(constant)) {
-            chunk.constants.emplace_back(lua50::bvalue(constant) != 0);
-        } else if (lua50::ttisnumber(constant)) {
-            chunk.constants.emplace_back(static_cast<double>(lua50::nvalue(constant)));
-        } else if (lua50::ttisstring(constant)) {
-            const lua50::TString* string = lua50::tsvalue(constant);
+        } else if (ttisboolean(constant)) {
+            chunk.constants.emplace_back(bvalue(constant) != 0);
+        } else if (ttisnumber(constant)) {
+            chunk.constants.emplace_back(static_cast<double>(nvalue(constant)));
+        } else if (ttisstring(constant)) {
+            const lua50::TString* string = tsvalue(constant);
 
-            chunk.constants.emplace_back(std::string(lua50::svalue(constant), string->tsv.len));
+            chunk.constants.emplace_back(std::string(svalue(constant), string->tsv.len));
         } else {
             if (out_error != nullptr) {
                 *out_error = "Unsupported Lua 5.0 constant type at index " + std::to_string(i);
@@ -439,6 +560,8 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
         }
     }
 
+
+        
     // --------------------------------------------------------
     // Child prototype metadata
     // --------------------------------------------------------
@@ -460,7 +583,8 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
         // Zero is a valid upvalue count.
         chunk.prototype_upvalue_counts.push_back(child->nups);
     }
-
+    if (chunk.code.empty() && out_error != nullptr)
+        *out_error = "Proto extraction produced an empty instruction vector";
     return chunk;
 }
 
@@ -584,9 +708,20 @@ frameentry:
             polylua::CompiledLuaFn compiled = host->on_function_entry(L, cl->p);
 
             if (compiled != nullptr) {
-                StkId first_result = static_cast<StkId>(
-                    compiled(static_cast<void*>(L), static_cast<const void*>(&host->runtime_shim()),
-                             static_cast<void*>(L->ci)));
+                const RuntimeShim& shim = host->runtime_shim();
+
+                // Validate callbacks used by the arithmetic/return JIT path.
+                assert(shim.save_pc != nullptr);
+                assert(shim.get_number_kind != nullptr);
+                assert(shim.get_integer != nullptr);
+                assert(shim.get_float != nullptr);
+                assert(shim.set_integer != nullptr);
+                assert(shim.set_float != nullptr);
+                assert(shim.ret != nullptr);
+
+                StkId first_result = static_cast<StkId>(compiled(static_cast<void*>(L),
+                                                                 static_cast<const void*>(&shim),
+                                                                 static_cast<void*>(L->ci)));
 
                 if (first_result == nullptr) {
                     luaG_runerror(L, "JIT function returned a null result pointer");

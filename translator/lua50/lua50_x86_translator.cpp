@@ -952,7 +952,7 @@ asmjit::Error Lua50X64Translator::emit_load_constant(asmjit::x86::Compiler& cc, 
 
     return cc.movsd(dst, constant);
 }
-#pragma MATH
+#pragma region MATH
 asmjit::Error Lua50X64Translator::emit_add(asmjit::x86::Compiler& cc, const asmjit::x86::Vec& dst,
                                            const asmjit::x86::Vec& lhs, const asmjit::x86::Vec& rhs)
 {
