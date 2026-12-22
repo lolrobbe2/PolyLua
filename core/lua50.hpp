@@ -6,6 +6,7 @@ namespace polylua::lua50 {
 #include <lua-5.0/lopcodes.h> // Must come AFTER lobject.h!
 #include <lua-5.0/lstate.h>
 #include <lua-5.0/llimits.h>
+#include <lua-5.0/lvm.h>
 #include <lua-5.0/lua.h>
 
 constexpr OpCode get_opcode(Instruction i)

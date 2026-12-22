@@ -6,7 +6,7 @@
 #include <string_view>
 #include <variant>
 #include <vector>
-
+#include <asmjit/core.h>
 namespace polylua {
 
 enum class LuaVersion : uint8_t
@@ -32,6 +32,7 @@ struct BytecodeChunk
     int                      num_params = 0;
     std::vector<uint32_t>    code;
     std::vector<LuaConstant> constants;
+    std::vector<uint8_t>     prototype_upvalue_counts;
 };
 
 // Host VM callbacks invoked by generated machine code
@@ -120,8 +121,12 @@ struct RuntimeShim
     void (*concat)(void*, void*, int dst, int first_reg, int last_reg) = nullptr;
 
     // Function calls
-    void (*call)(void*, void*, int base, int b, int c)      = nullptr;
-    void (*tail_call)(void*, void*, int base, int b, int c) = nullptr;
+    void (*call)(void*, void*, int base, int b, int c, int next_pc) = nullptr;
+
+    void* (*tail_call)(void*, void*, int base, int b, int c, int next_pc) = nullptr;
+
+    void* (*ret)(void*, void*, int first_reg, int nresults, int next_pc) = nullptr;
+    void (*save_pc)(void* L, void* frame, int next_pc)                   = nullptr;
 
     // Loop operations. Return 1 when the branch condition is true.
     int (*for_loop)(void*, void*, int base)         = nullptr;
@@ -133,11 +138,11 @@ struct RuntimeShim
 
     // Closure creation
     void (*create_closure)(void*, void*, int dst, int prototype_index, int pc) = nullptr;
-    // Function return
-    void (*ret)(void* L, void* frame, int first_reg, int nresults) = nullptr;
 };
-using CompiledLuaFn = void (*)(void* L, const RuntimeShim* shim, void* ci);
 
+/* this represents a AsmJit compiled lua function */
+
+using CompiledLuaFn = void* (*)(void* L, const void* shim, void* ci);
 // 1. Common Translator Interface (implemented per Version + Architecture)
 class IBytecodeTranslator
 {
@@ -151,7 +156,12 @@ public:
                                       std::string*         out_error = nullptr) = 0;
     virtual void          release_jit(CompiledLuaFn fn)                         = 0;
 };
-
+struct JitEntry
+{
+    uint32_t      call_count            = 0;
+    CompiledLuaFn function              = nullptr;
+    bool          compilation_attempted = false;
+};
 // 2. Host VM Interface
 class ILuaHost
 {
@@ -159,11 +169,13 @@ public:
     virtual ~ILuaHost()                                       = default;
     virtual LuaVersion    version() const noexcept            = 0;
     virtual BytecodeChunk get_bytecode(std::string_view code) = 0;
+    virtual void*         native_state() noexcept             = 0;
 };
 
 // Factories
-std::unique_ptr<ILuaHost>            create_host(LuaVersion version);
-std::unique_ptr<IBytecodeTranslator> create_translator(LuaVersion version,
+std::unique_ptr<ILuaHost>            create_host(LuaVersion version, uint32_t threshold = 100);
+std::unique_ptr<IBytecodeTranslator>
+create_translator(LuaVersion version,asmjit::JitRuntime& runtime,
                                                        TargetArch arch = TargetArch::Host);
 
 } // namespace polylua

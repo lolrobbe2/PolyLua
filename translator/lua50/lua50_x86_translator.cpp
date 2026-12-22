@@ -6,7 +6,10 @@
 #include <translator/lua50/lua50_x86_translator.hpp>
 
 namespace polylua {
-
+Lua50X64Translator::Lua50X64Translator(asmjit::JitRuntime& runtime)
+    : AsmJitX64TranslatorBase(runtime)
+{
+}
 CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::string* out_error)
 {
     using namespace asmjit;
@@ -20,7 +23,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
     CodeHolder code;
 
-    if (Error err = code.init(rt_.environment()); err != kErrorOk) {
+    if (Error err = code.init(m_runtime.environment()); err != kErrorOk) {
         if (out_error)
             *out_error = stringify_error(err);
 
@@ -29,8 +32,18 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
     x86::Compiler cc(&code);
 
-    FuncNode* func = cc.add_func(FuncSignature::build<void, void*, const RuntimeShim*, void*>());
+    FuncNode* func = nullptr;
 
+    Error err =
+        cc.add_func_node(Out(func), FuncSignature::build<void*, void*, const void*, void*>());
+
+    if (err != Error::kOk || func == nullptr) {
+        if (out_error) {
+            *out_error = std::string("Failed to create AsmJit function: ") + stringify_error(err);
+        }
+
+        return nullptr;
+    }
     // Create virtual registers representing the function arguments.
     x86::Gp L    = cc.new_gp_ptr("L");
     x86::Gp shim = cc.new_gp_ptr("shim");
@@ -41,7 +54,33 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
     func->set_arg(1, shim);
     func->set_arg(2, ci);
 
+    std::vector<asmjit::Label> labels;
+    labels.reserve(chunk.code.size() + 1);
+
+    for (size_t i = 0; i <= chunk.code.size(); ++i)
+        labels.push_back(cc.new_label());
+
     for (size_t pc = 0; pc < chunk.code.size(); ++pc) {
+        err = cc.bind(labels[pc]);
+
+        if (err != kErrorOk) {
+            if (out_error)
+                *out_error = stringify_error(err);
+
+            return nullptr;
+        }
+        InvokeNode* save_pc_invoke = nullptr;
+
+        err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                                FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                                Imm(static_cast<int>(pc + 1)));
+
+        if (err != Error::kOk) {
+            if (out_error)
+                *out_error = stringify_error(err);
+
+            return nullptr;
+        }
         lua50::Instruction inst = chunk.code[pc];
 
         lua50::OpCode op = lua50::get_opcode(inst);
@@ -51,7 +90,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         int c  = lua50::get_arg_c(inst);
         int bx = lua50::get_arg_bx(inst);
 
-        Error err = kErrorOk;
+        err = kErrorOk;
 
         switch (op) {
         case lua50::OP_MOVE: {
@@ -72,11 +111,14 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         case lua50::OP_LOADBOOL: {
             err = emit_load_bool(cc, L, shim, ci, a, b);
 
-            // C != 0 skips the next bytecode instruction.
-            // This simple handling is only valid before implementing
-            // general branch-target labels.
-            if (err == kErrorOk && c != 0)
-                ++pc;
+            if (err == Error::kOk && c != 0) {
+                const size_t target = pc + 2;
+
+                if (target >= labels.size())
+                    err = Error::kInvalidArgument;
+                else
+                    err = cc.jmp(labels[target]);
+            }
 
             break;
         }
@@ -167,22 +209,495 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
             break;
         }
-
-        case lua50::OP_RETURN: {
+        case lua50::OP_CALL: {
             InvokeNode* invoke = nullptr;
 
-            int nresults = (b == 0) ? -1 : b - 1;
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, call),
+                                    FuncSignature::build<void, void*, void*, int, int, int, int>(),
+                                    invoke, Imm(a), Imm(b), Imm(c), Imm(static_cast<int>(pc + 1)));
 
-            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, ret),
-                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
-                                    Imm(a), Imm(nresults));
+            break;
+        }
+        case lua50::OP_TAILCALL: {
+            InvokeNode* invoke = nullptr;
+            x86::Gp     result = cc.new_gp_ptr();
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, tail_call),
+                                    FuncSignature::build<void*, void*, void*, int, int, int, int>(),
+                                    invoke, Imm(a), Imm(b), Imm(c), Imm(static_cast<int>(pc + 1)));
+
+            if (err == kErrorOk) {
+                invoke->set_ret(0, result);
+                err = cc.mov(x86::rax, result);
+            }
 
             if (err == kErrorOk)
                 err = cc.ret();
 
             break;
         }
+        case lua50::OP_RETURN: {
+            InvokeNode* invoke = nullptr;
+            x86::Gp     result = cc.new_gp_ptr();
 
+            const int nresults = (b == 0) ? -1 : b - 1;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, ret),
+                                    FuncSignature::build<void*, void*, void*, int, int, int>(),
+                                    invoke, Imm(a), Imm(nresults), Imm(static_cast<int>(pc + 1)));
+
+            if (err == kErrorOk) {
+                invoke->set_ret(0, result);
+                err = cc.mov(x86::rax, result);
+            }
+
+            if (err == kErrorOk)
+                err = cc.ret();
+
+            break;
+        }
+        case lua50::OP_FORLOOP: {
+            const int sbx    = bx - MAXARG_sBx;
+            const int target = static_cast<int>(pc) + 1 + sbx;
+
+            if (target < 0 || target > static_cast<int>(chunk.code.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke    = nullptr;
+            x86::Gp     condition = cc.new_gp32();
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, for_loop),
+                                    FuncSignature::build<int, void*, void*, int>(), invoke, Imm(a));
+
+            if (err != kErrorOk)
+                break;
+
+            invoke->set_ret(0, condition);
+
+            err = cc.test(condition, condition);
+
+            if (err == kErrorOk)
+                err = cc.jnz(labels[static_cast<size_t>(target)]);
+
+            break;
+        }
+        case lua50::OP_TFORPREP: {
+            const int sbx    = bx - MAXARG_sBx;
+            const int target = static_cast<int>(pc) + 1 + sbx;
+
+            if (target < 0 || target > static_cast<int>(chunk.code.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, tfor_prep),
+                                    FuncSignature::build<int, void*, void*, int>(), invoke, Imm(a));
+
+            if (err == kErrorOk)
+                err = cc.jmp(labels[static_cast<size_t>(target)]);
+
+            break;
+        }
+        case lua50::OP_TFORLOOP: {
+            if (a + c + 2 >= chunk.max_stack || pc + 1 >= chunk.code.size() ||
+                lua50::get_opcode(chunk.code[pc + 1]) != lua50::OP_JMP) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            const int skip_target = static_cast<int>(pc) + 2;
+
+            const int jump_sbx = lua50::get_arg_bx(chunk.code[pc + 1]) - MAXARG_sBx;
+
+            const int jump_target = skip_target + jump_sbx;
+
+            if (jump_target < 0 || jump_target > static_cast<int>(chunk.code.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke    = nullptr;
+            x86::Gp     condition = cc.new_gp32();
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, tfor_loop),
+                                    FuncSignature::build<int, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(c));
+
+            if (err != Error::kOk)
+                break;
+
+            invoke->set_ret(0, condition);
+
+            err = cc.test(condition, condition);
+
+            if (err == Error::kOk)
+                err = cc.jnz(labels[static_cast<size_t>(jump_target)]);
+
+            if (err == Error::kOk)
+                err = cc.jmp(labels[static_cast<size_t>(skip_target)]);
+
+            if (err == Error::kOk)
+                ++pc; // Consume paired OP_JMP.
+
+            break;
+        }
+        case lua50::OP_SETLIST:
+        case lua50::OP_SETLISTO: {
+            InvokeNode* invoke = nullptr;
+
+            const int open = (op == lua50::OP_SETLISTO) ? 1 : 0;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_list),
+                                    FuncSignature::build<void, void*, void*, int, int, int>(),
+                                    invoke, Imm(a), Imm(bx), Imm(open));
+
+            break;
+        }
+        case lua50::OP_GETGLOBAL: {
+            if (a >= chunk.max_stack || bx >= static_cast<int>(chunk.constants.size()) ||
+                !std::holds_alternative<std::string>(chunk.constants[static_cast<size_t>(bx)])) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, get_global),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(bx));
+
+            break;
+        }
+
+        case lua50::OP_SETGLOBAL: {
+            if (a >= chunk.max_stack || bx >= static_cast<int>(chunk.constants.size()) ||
+                !std::holds_alternative<std::string>(chunk.constants[static_cast<size_t>(bx)])) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_global),
+                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
+                                    Imm(a), Imm(bx));
+
+            break;
+        }
+        case lua50::OP_GETTABLE: {
+            if (a >= chunk.max_stack || b >= chunk.max_stack) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            RuntimeOperand key = decode_rk(c);
+
+            if (key.kind == RuntimeOperandKind::Invalid ||
+                (key.kind == RuntimeOperandKind::Constant && key.index >= chunk.constants.size()) ||
+                (key.kind == RuntimeOperandKind::Register &&
+                 key.index >= static_cast<uint32_t>(chunk.max_stack))) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(
+                cc, L, shim, ci, offsetof(RuntimeShim, get_table),
+                FuncSignature::build<void, void*, void*, int, int, uint32_t, uint32_t>(), invoke,
+                Imm(a), Imm(b), Imm(static_cast<uint32_t>(key.kind)), Imm(key.index));
+
+            break;
+        }
+
+        case lua50::OP_SETTABLE: {
+            if (a >= chunk.max_stack) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            RuntimeOperand key   = decode_rk(b);
+            RuntimeOperand value = decode_rk(c);
+
+            if (key.kind == RuntimeOperandKind::Invalid ||
+                value.kind == RuntimeOperandKind::Invalid ||
+                (key.kind == RuntimeOperandKind::Constant && key.index >= chunk.constants.size()) ||
+                (value.kind == RuntimeOperandKind::Constant &&
+                 value.index >= chunk.constants.size()) ||
+                (key.kind == RuntimeOperandKind::Register &&
+                 key.index >= static_cast<uint32_t>(chunk.max_stack)) ||
+                (value.kind == RuntimeOperandKind::Register &&
+                 value.index >= static_cast<uint32_t>(chunk.max_stack))) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_table),
+                                    FuncSignature::build<void, void*, void*, int, uint32_t,
+                                                         uint32_t, uint32_t, uint32_t>(),
+                                    invoke, Imm(a), Imm(static_cast<uint32_t>(key.kind)),
+                                    Imm(key.index), Imm(static_cast<uint32_t>(value.kind)),
+                                    Imm(value.index));
+
+            break;
+        }
+        case lua50::OP_NEWTABLE: {
+            if (a >= chunk.max_stack) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            int array_size_hint = b;
+
+            if (b >= 8) {
+                const unsigned int shift    = static_cast<unsigned int>((b >> 3) - 1);
+                const unsigned int mantissa = static_cast<unsigned int>((b & 7) + 8);
+
+                if (shift >= static_cast<unsigned int>(std::numeric_limits<int>::digits) ||
+                    mantissa >
+                        (static_cast<unsigned int>(std::numeric_limits<int>::max()) >> shift)) {
+                    err = Error::kInvalidArgument;
+                    break;
+                }
+
+                array_size_hint = static_cast<int>(mantissa << shift);
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, new_table),
+                                    FuncSignature::build<void, void*, void*, int, int, int>(),
+                                    invoke, Imm(a), Imm(array_size_hint), Imm(c));
+
+            break;
+        }
+        case lua50::OP_SELF: {
+            if (a + 1 >= chunk.max_stack || b >= chunk.max_stack) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            RuntimeOperand key = decode_rk(c);
+
+            if (key.kind == RuntimeOperandKind::Invalid ||
+                (key.kind == RuntimeOperandKind::Constant && key.index >= chunk.constants.size()) ||
+                (key.kind == RuntimeOperandKind::Register &&
+                 key.index >= static_cast<uint32_t>(chunk.max_stack))) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            if (key.kind == RuntimeOperandKind::Constant &&
+                !std::holds_alternative<std::string>(chunk.constants[key.index])) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(
+                cc, L, shim, ci, offsetof(RuntimeShim, self),
+                FuncSignature::build<void, void*, void*, int, int, uint32_t, uint32_t>(), invoke,
+                Imm(a), Imm(b), Imm(static_cast<uint32_t>(key.kind)), Imm(key.index));
+
+            break;
+        }
+        case lua50::OP_CONCAT: {
+            if (a >= chunk.max_stack || b > c || c >= chunk.max_stack) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, concat),
+                                    FuncSignature::build<void, void*, void*, int, int, int>(),
+                                    invoke, Imm(a), Imm(b), Imm(c));
+
+            break;
+        }
+        case lua50::OP_JMP: {
+            const int sbx    = bx - MAXARG_sBx;
+            const int target = static_cast<int>(pc) + 1 + sbx;
+
+            if (target < 0 || target > static_cast<int>(chunk.code.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            err = cc.jmp(labels[static_cast<size_t>(target)]);
+
+            break;
+        }
+        case lua50::OP_EQ:
+        case lua50::OP_LT:
+        case lua50::OP_LE: {
+            if (a > 1 || pc + 1 >= chunk.code.size() ||
+                lua50::get_opcode(chunk.code[pc + 1]) != lua50::OP_JMP) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            RuntimeOperand lhs = decode_rk(b);
+            RuntimeOperand rhs = decode_rk(c);
+
+            if (lhs.kind == RuntimeOperandKind::Invalid ||
+                rhs.kind == RuntimeOperandKind::Invalid ||
+                (lhs.kind == RuntimeOperandKind::Constant && lhs.index >= chunk.constants.size()) ||
+                (rhs.kind == RuntimeOperandKind::Constant && rhs.index >= chunk.constants.size()) ||
+                (lhs.kind == RuntimeOperandKind::Register &&
+                 lhs.index >= static_cast<uint32_t>(chunk.max_stack)) ||
+                (rhs.kind == RuntimeOperandKind::Register &&
+                 rhs.index >= static_cast<uint32_t>(chunk.max_stack))) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            RuntimeCompareOp compare_op = RuntimeCompareOp::Equal;
+
+            if (op == lua50::OP_LT)
+                compare_op = RuntimeCompareOp::Less;
+            else if (op == lua50::OP_LE)
+                compare_op = RuntimeCompareOp::LessEqual;
+
+            const int skip_target = static_cast<int>(pc) + 2;
+
+            const int jump_sbx = lua50::get_arg_bx(chunk.code[pc + 1]) - MAXARG_sBx;
+
+            const int jump_target = skip_target + jump_sbx;
+
+            if (jump_target < 0 || jump_target > static_cast<int>(chunk.code.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke     = nullptr;
+            x86::Gp     comparison = cc.new_gp32();
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, compare),
+                                    FuncSignature::build<int, void*, void*, uint32_t, uint32_t,
+                                                         uint32_t, uint32_t, uint32_t>(),
+                                    invoke, Imm(static_cast<uint32_t>(compare_op)),
+                                    Imm(static_cast<uint32_t>(lhs.kind)), Imm(lhs.index),
+                                    Imm(static_cast<uint32_t>(rhs.kind)), Imm(rhs.index));
+
+            if (err != Error::kOk)
+                break;
+
+            invoke->set_ret(0, comparison);
+
+            err = cc.cmp(comparison, Imm(a));
+
+            if (err == Error::kOk)
+                err = cc.jne(labels[static_cast<size_t>(skip_target)]);
+
+            if (err == Error::kOk)
+                err = cc.jmp(labels[static_cast<size_t>(jump_target)]);
+
+            if (err == Error::kOk)
+                ++pc; // Consume the paired OP_JMP.
+
+            break;
+        }
+        case lua50::OP_TEST: {
+            if (a >= chunk.max_stack || b >= chunk.max_stack || c > 1 ||
+                pc + 1 >= chunk.code.size() ||
+                lua50::get_opcode(chunk.code[pc + 1]) != lua50::OP_JMP) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            const int skip_target = static_cast<int>(pc) + 2;
+
+            const int jump_sbx = lua50::get_arg_bx(chunk.code[pc + 1]) - MAXARG_sBx;
+
+            const int jump_target = skip_target + jump_sbx;
+
+            if (jump_target < 0 || jump_target > static_cast<int>(chunk.code.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+            x86::Gp     truth  = cc.new_gp32();
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, is_truthy),
+                                    FuncSignature::build<int, void*, void*, int>(), invoke, Imm(b));
+
+            if (err != Error::kOk)
+                break;
+
+            invoke->set_ret(0, truth);
+
+            err = cc.cmp(truth, Imm(c));
+
+            if (err == Error::kOk)
+                err = cc.jne(labels[static_cast<size_t>(skip_target)]);
+
+            if (err == Error::kOk)
+                err = emit_move(cc, L, shim, ci, a, b);
+
+            if (err == Error::kOk)
+                err = cc.jmp(labels[static_cast<size_t>(jump_target)]);
+
+            if (err == Error::kOk)
+                ++pc; // Consume the paired OP_JMP.
+
+            break;
+        }
+        case lua50::OP_CLOSURE: {
+            if (a >= chunk.max_stack ||
+                bx >= static_cast<int>(chunk.prototype_upvalue_counts.size())) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            const size_t nups = chunk.prototype_upvalue_counts[static_cast<size_t>(bx)];
+
+            if (pc + nups >= chunk.code.size()) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            bool captures_valid = true;
+
+            for (size_t i = 1; i <= nups; ++i) {
+                const lua50::Instruction capture    = chunk.code[pc + i];
+                const lua50::OpCode      capture_op = lua50::get_opcode(capture);
+
+                if (capture_op != lua50::OP_MOVE && capture_op != lua50::OP_GETUPVAL) {
+                    captures_valid = false;
+                    break;
+                }
+
+                if (capture_op == lua50::OP_MOVE && lua50::get_arg_b(capture) >= chunk.max_stack) {
+                    captures_valid = false;
+                    break;
+                }
+            }
+
+            if (!captures_valid) {
+                err = Error::kInvalidArgument;
+                break;
+            }
+
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, create_closure),
+                                    FuncSignature::build<void, void*, void*, int, int, int>(),
+                                    invoke, Imm(a), Imm(bx), Imm(static_cast<int>(pc)));
+
+            if (err == Error::kOk)
+                pc += nups; // The outer loop increments once more.
+
+            break;
+        }
         default: {
             if (out_error)
                 *out_error = "Unsupported Lua 5.0 opcode";
@@ -199,7 +714,29 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         }
     }
 
-    cc.ret();
+    err = cc.bind(labels[chunk.code.size()]);
+
+    if (err != Error::kOk) {
+        if (out_error)
+            *out_error = stringify_error(err);
+
+        return nullptr;
+    }
+
+    // Defensive return for synthetic test chunks that fall through.
+    // Real Lua functions should terminate with OP_RETURN or OP_TAILCALL.
+    err = cc.xor_(x86::eax, x86::eax);
+
+    if (err == Error::kOk)
+        err = cc.ret();
+
+    if (err != Error::kOk) {
+        if (out_error)
+            *out_error = stringify_error(err);
+
+        return nullptr;
+    }
+
     cc.end_func();
 
     if (Error err = cc.finalize(); err != kErrorOk) {
@@ -211,7 +748,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
     CompiledLuaFn fn = nullptr;
 
-    if (Error err = rt_.add(&fn, &code); err != kErrorOk) {
+    if (Error err = m_runtime.add(&fn, &code); err != kErrorOk) {
         if (out_error)
             *out_error = stringify_error(err);
 

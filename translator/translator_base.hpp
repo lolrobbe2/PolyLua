@@ -11,12 +11,13 @@ public:
     void release_jit(CompiledLuaFn fn) override
     {
         if (fn) {
-            rt_.release(fn);
+            m_runtime.release(fn);
         }
     }
 
 protected:
-    asmjit::JitRuntime rt_;
+    explicit AsmJitTranslatorBase(asmjit::JitRuntime& runtime) : m_runtime(runtime) {}
+    asmjit::JitRuntime& m_runtime;
 };
 
 } // namespace polylua

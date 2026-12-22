@@ -8,6 +8,8 @@ namespace polylua {
 class Lua50X64Translator final : public AsmJitX64TranslatorBase
 {
 public:
+    explicit Lua50X64Translator(asmjit::JitRuntime& runtime);
+
     LuaVersion source_version() const noexcept override
     {
         return LuaVersion::Lua50;

@@ -10,6 +10,7 @@ namespace polylua {
 class AsmJitX64TranslatorBase : public AsmJitTranslatorBase
 {
 protected:
+    explicit AsmJitX64TranslatorBase(asmjit::JitRuntime& runtime) : AsmJitTranslatorBase(runtime) {}
     template <typename... Args>
     asmjit::Error emit_runtime_call(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
                                     const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,

@@ -1,8 +1,7 @@
-#include <core/polylua.hpp>
-#include "lua50/lua50_x86_translator.hpp"
+#include <adapters/lua50/adapter_50.hpp>
+#include <translator/lua50/lua50_x86_translator.hpp>
 
 namespace polylua {
-
 namespace {
 
 TargetArch resolve_host_arch()
@@ -15,10 +14,16 @@ TargetArch resolve_host_arch()
     return TargetArch::Host;
 #endif
 }
-
 } // namespace
-
-std::unique_ptr<IBytecodeTranslator> create_translator(LuaVersion version, TargetArch arch)
+std::unique_ptr<ILuaHost> create_host(LuaVersion version, uint32_t threshold)
+{
+    if (version == LuaVersion::Lua50) {
+        return std::make_unique<Lua50Host>(threshold);
+    }
+    return nullptr;
+}
+std::unique_ptr<IBytecodeTranslator>
+create_translator(LuaVersion version, asmjit::JitRuntime& runtime, TargetArch arch)
 {
     if (arch == TargetArch::Host) {
         arch = resolve_host_arch();
@@ -27,7 +32,7 @@ std::unique_ptr<IBytecodeTranslator> create_translator(LuaVersion version, Targe
     switch (version) {
     case LuaVersion::Lua50:
         if (arch == TargetArch::X64) {
-            return std::make_unique<Lua50X64Translator>();
+            return std::make_unique<Lua50X64Translator>(runtime);
         }
         // Future: if (arch == TargetArch::ARM64) return std::make_unique<Lua50ARM64Translator>();
         break;
@@ -37,5 +42,4 @@ std::unique_ptr<IBytecodeTranslator> create_translator(LuaVersion version, Targe
 
     return nullptr;
 }
-
 } // namespace polylua
