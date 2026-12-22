@@ -22,12 +22,15 @@ public:
     }
 
     CompiledLuaFn on_function_entry(lua50::lua_State* L, lua50::Proto* proto);
+    std::size_t   successful_jit_compilations() const noexcept;
+
 private:
     lua50::lua_State*                                      L_ = nullptr;
     asmjit::JitRuntime                                     m_runtime;
     std::unique_ptr<IBytecodeTranslator>                   p_translator;
     std::unordered_map<const lua50::Proto*, JitEntry>      m_registry;
     RuntimeShim                                            m_shim{};
-    uint32_t                                               m_jit_threshold = 100;
+    uint32_t                                               m_jit_threshold;
+    std::size_t                                            m_successful_jit_compilations = 0;
 };
 }

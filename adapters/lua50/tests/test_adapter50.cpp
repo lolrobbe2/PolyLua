@@ -175,8 +175,7 @@ TEST_CASE("PolyLua Lua 5.0 host", "[host50]")
         Lua50Host* host50 = dynamic_cast<Lua50Host*>(host.get());
         REQUIRE(host50 != nullptr);
 
-        std::string error;
-
+        std::string         error;
         const BytecodeChunk chunk = host50->get_bytecode(source, &error);
 
         INFO("Extraction error: " << error);
@@ -185,60 +184,8 @@ TEST_CASE("PolyLua Lua 5.0 host", "[host50]")
         INFO("Child prototype count: " << chunk.prototype_upvalue_counts.size());
 
         REQUIRE_FALSE(chunk.code.empty());
-
         REQUIRE(chunk.prototype_upvalue_counts.size() == 1);
-        CHECK(chunk.prototype_upvalue_counts[0] == 0);
-    }
-    SECTION("Records a nested prototype with no upvalues")
-    {
-        const BytecodeChunk chunk = host->get_bytecode(R"lua(
-        return function(value)
-            return value
-        end
-    )lua");
 
-        REQUIRE_FALSE(chunk.code.empty());
-
-        REQUIRE(chunk.prototype_upvalue_counts.size() == 1);
-        CHECK(chunk.prototype_upvalue_counts[0] == 0);
-    }
-
-    SECTION("Records a nested prototype with no upvalues")
-    {
-        constexpr char source[] = R"lua(
-        return function(value)
-            return value
-        end
-    )lua";
-
-        lua50::lua_State* L = static_cast<lua50::lua_State*>(host->native_state());
-
-        REQUIRE(L != nullptr);
-
-        const int initial_top = lua50::lua_gettop(L);
-
-        // First, check Lua's own compiler independently.
-        const int status =
-            lua50::luaL_loadbuffer(L, source, sizeof(source) - 1, "=no-upvalue-test");
-
-        std::string load_error;
-
-        if (status != 0) {
-            const char* error = lua50::lua_tostring(L, -1);
-            load_error        = error != nullptr ? error : "Unknown Lua compiler error";
-        }
-
-        lua50::lua_settop(L, initial_top);
-
-        INFO("Lua compiler error: " << load_error);
-        REQUIRE(status == 0);
-
-        // Now test our bytecode extraction.
-        const BytecodeChunk chunk = host->get_bytecode(source);
-
-        REQUIRE_FALSE(chunk.code.empty());
-
-        REQUIRE(chunk.prototype_upvalue_counts.size() == 1);
         CHECK(chunk.prototype_upvalue_counts[0] == 0);
     }
 
@@ -447,39 +394,158 @@ TEST_CASE("PolyLua Lua 5.0 JIT execution", "[host50][jit50]")
 {
     using namespace polylua;
 
-    // Threshold of 2 should make the second invocation of add eligible
-    // for compilation, assuming on_function_entry increments call_count
-    // before comparing it with the threshold.
-    std::unique_ptr<ILuaHost> host = create_host(LuaVersion::Lua50, 2U);
+    SECTION("Compiles and executes a top-level chunk")
+    {
+        std::unique_ptr<ILuaHost> host = create_host(LuaVersion::Lua50, 1U);
 
-    REQUIRE(host != nullptr);
+        REQUIRE(host != nullptr);
 
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(host->native_state());
+        Lua50Host* host50 = dynamic_cast<Lua50Host*>(host.get());
+        REQUIRE(host50 != nullptr);
 
-    REQUIRE(L != nullptr);
+        lua50::lua_State* L = static_cast<lua50::lua_State*>(host->native_state());
 
-    const int initial_top = lua50::lua_gettop(L);
+        REQUIRE(L != nullptr);
 
-    const int status = load_and_pcall(L,
-                                      R"(
-            local function add(a, b)
-                return a + b
-            end
+        const int initial_top = lua50::lua_gettop(L);
 
-            local first = add(10, 20)
-            local second = add(30, 40)
+        const int status = load_and_pcall(L,
+                                          R"lua(
+                local a = 1
+                local b = 2
+                local c = 3
 
-            return first, second
-        )");
+                return a + b * c
+            )lua");
 
-    REQUIRE(status == 0);
-    REQUIRE(lua50::lua_gettop(L) - initial_top == 2);
+        REQUIRE(status == 0);
+        REQUIRE(lua50::lua_gettop(L) - initial_top == 1);
 
-    CHECK(lua50::lua_type(L, initial_top + 1) == LUA_TNUMBER);
-    CHECK(lua50::lua_type(L, initial_top + 2) == LUA_TNUMBER);
+        CHECK(lua50::lua_type(L, -1) == LUA_TNUMBER);
+        CHECK(lua50::lua_tonumber(L, -1) == 7.0);
 
-    CHECK(lua50::lua_tonumber(L, initial_top + 1) == 30.0);
-    CHECK(lua50::lua_tonumber(L, initial_top + 2) == 70.0);
+        // A threshold of 1 should compile the top-level chunk.
+        CHECK(host50->successful_jit_compilations() == 1U);
 
-    lua50::lua_settop(L, initial_top);
+        lua50::lua_settop(L, initial_top);
+    }
+
+    SECTION("Does not compile a function before its threshold")
+    {
+        std::unique_ptr<ILuaHost> host = create_host(LuaVersion::Lua50, 2U);
+
+        REQUIRE(host != nullptr);
+
+        Lua50Host* host50 = dynamic_cast<Lua50Host*>(host.get());
+        REQUIRE(host50 != nullptr);
+
+        lua50::lua_State* L = static_cast<lua50::lua_State*>(host->native_state());
+
+        REQUIRE(L != nullptr);
+
+        const int initial_top = lua50::lua_gettop(L);
+
+        const int status = load_and_pcall(L,
+                                          R"lua(
+                local function add(a, b)
+                    return a + b
+                end
+
+                return add(10, 20)
+            )lua");
+
+        REQUIRE(status == 0);
+        REQUIRE(lua50::lua_gettop(L) - initial_top == 1);
+
+        CHECK(lua50::lua_tonumber(L, -1) == 30.0);
+
+        // The top-level chunk and add() are each invoked only once.
+        CHECK(host50->successful_jit_compilations() == 0U);
+
+        lua50::lua_settop(L, initial_top);
+    }
+
+    SECTION("Compiles a hot function after its threshold is reached")
+    {
+        std::unique_ptr<ILuaHost> host = create_host(LuaVersion::Lua50, 2U);
+
+        REQUIRE(host != nullptr);
+
+        Lua50Host* host50 = dynamic_cast<Lua50Host*>(host.get());
+        REQUIRE(host50 != nullptr);
+
+        lua50::lua_State* L = static_cast<lua50::lua_State*>(host->native_state());
+
+        REQUIRE(L != nullptr);
+
+        const int initial_top = lua50::lua_gettop(L);
+
+        const int status = load_and_pcall(L,
+                                          R"lua(
+                local function add(a, b)
+                    return a + b
+                end
+
+                local first = add(10, 20)
+                local second = add(30, 40)
+
+                return first, second
+            )lua");
+
+        REQUIRE(status == 0);
+        REQUIRE(lua50::lua_gettop(L) - initial_top == 2);
+
+        CHECK(lua50::lua_type(L, initial_top + 1) == LUA_TNUMBER);
+        CHECK(lua50::lua_type(L, initial_top + 2) == LUA_TNUMBER);
+
+        CHECK(lua50::lua_tonumber(L, initial_top + 1) == 30.0);
+        CHECK(lua50::lua_tonumber(L, initial_top + 2) == 70.0);
+
+        // The top-level chunk is only invoked once. The second invocation
+        // of add() reaches the threshold and should compile it.
+        CHECK(host50->successful_jit_compilations() == 1U);
+
+        lua50::lua_settop(L, initial_top);
+    }
+
+    SECTION("Compiled code can call another Lua function")
+    {
+        std::unique_ptr<ILuaHost> host = create_host(LuaVersion::Lua50, 1U);
+
+        REQUIRE(host != nullptr);
+
+        Lua50Host* host50 = dynamic_cast<Lua50Host*>(host.get());
+        REQUIRE(host50 != nullptr);
+
+        lua50::lua_State* L = static_cast<lua50::lua_State*>(host->native_state());
+
+        REQUIRE(L != nullptr);
+
+        const int initial_top = lua50::lua_gettop(L);
+
+        const int status = load_and_pcall(L,
+                                          R"lua(
+                local function add_one(value)
+                    return value + 1
+                end
+
+                local function call_add(value)
+                    return add_one(value)
+                end
+
+                return call_add(41)
+            )lua");
+
+        REQUIRE(status == 0);
+        REQUIRE(lua50::lua_gettop(L) - initial_top == 1);
+
+        CHECK(lua50::lua_type(L, -1) == LUA_TNUMBER);
+        CHECK(lua50::lua_tonumber(L, -1) == 42.0);
+
+        // The top-level chunk, call_add(), and add_one() should each
+        // have been compiled on their first entry.
+        CHECK(host50->successful_jit_compilations() == 3U);
+
+        lua50::lua_settop(L, initial_top);
+    }
 }

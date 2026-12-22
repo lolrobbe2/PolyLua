@@ -161,6 +161,509 @@ void jit_set_float(void* state, void*, int reg, double value)
 
     setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
 }
+
+// ------------------------------------------------------------
+// Common helpers
+// ------------------------------------------------------------
+
+lua50::LClosure* jit_current_closure(lua50::lua_State* L)
+{
+    return &clvalue(L->base - 1)->l;
+}
+
+lua50::TObject* jit_resolve_operand(lua50::lua_State* L, RuntimeOperandKind kind, uint32_t index)
+{
+    switch (kind) {
+    case RuntimeOperandKind::Register:
+        if (index >= static_cast<uint32_t>(L->ci->top - L->base)) {
+            lua50::luaG_runerror(L, "JIT register index out of range");
+            return nullptr;
+        }
+
+        return L->base + index;
+
+    case RuntimeOperandKind::Constant: {
+        lua50::LClosure* closure = jit_current_closure(L);
+
+        if (index >= static_cast<uint32_t>(closure->p->sizek)) {
+            lua50::luaG_runerror(L, "JIT constant index out of range");
+            return nullptr;
+        }
+
+        return closure->p->k + index;
+    }
+
+    default:
+        lua50::luaG_runerror(L, "Invalid JIT operand");
+        return nullptr;
+    }
+}
+
+// ------------------------------------------------------------
+// MOVE
+// ------------------------------------------------------------
+
+void jit_move(void* state, void*, int dst, int src)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    setobjs2s(L->base + dst, L->base + src);
+}
+
+// ------------------------------------------------------------
+// LOADK
+// ------------------------------------------------------------
+
+void jit_load_constant(void* state, void*, int dst, int constant_index)
+{
+    lua50::lua_State* L       = static_cast<lua50::lua_State*>(state);
+    lua50::LClosure*  closure = jit_current_closure(L);
+
+    setobj2s(L->base + dst, closure->p->k + constant_index);
+}
+
+// ------------------------------------------------------------
+// LOADBOOL
+// ------------------------------------------------------------
+
+void jit_set_boolean(void* state, void*, int reg, int value)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    setbvalue(L->base + reg, value);
+}
+
+// ------------------------------------------------------------
+// LOADNIL
+// ------------------------------------------------------------
+
+void jit_set_nil_range(void* state, void*, int first, int last)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    for (int reg = first; reg <= last; ++reg)
+        setnilvalue(L->base + reg);
+}
+
+// ------------------------------------------------------------
+// Comparisons
+// ------------------------------------------------------------
+
+int jit_compare(void* state, void*, RuntimeCompareOp op, RuntimeOperandKind lhs_kind,
+                uint32_t lhs_index, RuntimeOperandKind rhs_kind, uint32_t rhs_index)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::TObject* lhs = jit_resolve_operand(L, lhs_kind, lhs_index);
+    lua50::TObject* rhs = jit_resolve_operand(L, rhs_kind, rhs_index);
+
+    if (lhs == nullptr || rhs == nullptr)
+        return 0;
+
+    switch (op) {
+    case RuntimeCompareOp::Equal:
+        // Lua 5.0 only calls luaV_equalval for matching types.
+        if (ttype(lhs) != ttype(rhs))
+            return 0;
+
+        return lua50::luaV_equalval(L, lhs, rhs);
+
+    case RuntimeCompareOp::Less:
+        return lua50::luaV_lessthan(L, lhs, rhs);
+
+    case RuntimeCompareOp::LessEqual:
+        // luaV_lessequal is static in Lua 5.0's lvm.c.
+        // This adapter embeds lvm.c in the same translation unit.
+        return lua50::luaV_lessequal(L, lhs, rhs);
+    }
+
+    lua50::luaG_runerror(L, "Invalid JIT comparison operation");
+    return 0;
+}
+
+// ------------------------------------------------------------
+// TEST / NOT
+// ------------------------------------------------------------
+
+int jit_is_truthy(void* state, void*, int reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    return !l_isfalse(L->base + reg);
+}
+
+// ------------------------------------------------------------
+// GETUPVAL
+// ------------------------------------------------------------
+
+void jit_get_upvalue(void* state, void*, int dst, int index)
+{
+    lua50::lua_State* L       = static_cast<lua50::lua_State*>(state);
+    lua50::LClosure*  closure = jit_current_closure(L);
+
+    if (index < 0 || index >= closure->nupvalues) {
+        lua50::luaG_runerror(L, "JIT upvalue index out of range");
+        return;
+    }
+
+    setobj2s(L->base + dst, closure->upvals[index]->v);
+}
+
+// ------------------------------------------------------------
+// SETUPVAL
+// ------------------------------------------------------------
+
+void jit_set_upvalue(void* state, void*, int src, int index)
+{
+    lua50::lua_State* L       = static_cast<lua50::lua_State*>(state);
+    lua50::LClosure*  closure = jit_current_closure(L);
+
+    if (index < 0 || index >= closure->nupvalues) {
+        lua50::luaG_runerror(L, "JIT upvalue index out of range");
+        return;
+    }
+
+    setobj(closure->upvals[index]->v, L->base + src);
+}
+
+// ------------------------------------------------------------
+// CLOSE
+// ------------------------------------------------------------
+
+void jit_close_upvalues(void* state, void*, int first_reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    if (L->openupval != nullptr)
+        lua50::luaF_close(L, L->base + first_reg);
+}
+
+// ------------------------------------------------------------
+// GETGLOBAL
+// ------------------------------------------------------------
+
+void jit_get_global(void* state, void*, int dst, int constant_index)
+{
+    lua50::lua_State* L       = static_cast<lua50::lua_State*>(state);
+    lua50::LClosure*  closure = jit_current_closure(L);
+
+    lua50::TObject* key = closure->p->k + constant_index;
+
+    const lua50::TObject* value = lua50::luaV_gettable(L, &closure->g, key, 0);
+
+    // Reacquire L->base after a possible metamethod call.
+    setobj2s(L->base + dst, value);
+}
+
+// ------------------------------------------------------------
+// SETGLOBAL
+// ------------------------------------------------------------
+
+void jit_set_global(void* state, void*, int src, int constant_index)
+{
+    lua50::lua_State* L       = static_cast<lua50::lua_State*>(state);
+    lua50::LClosure*  closure = jit_current_closure(L);
+
+    lua50::TObject* key = closure->p->k + constant_index;
+
+    lua50::luaV_settable(L, &closure->g, key, L->base + src);
+}
+
+// ------------------------------------------------------------
+// GETTABLE
+// ------------------------------------------------------------
+
+void jit_get_table(void* state, void*, int dst, int table_reg, RuntimeOperandKind key_kind,
+                   uint32_t key_index)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::TObject* table = L->base + table_reg;
+
+    lua50::TObject* key = jit_resolve_operand(L, key_kind, key_index);
+
+    if (key == nullptr)
+        return;
+
+    const lua50::TObject* value = lua50::luaV_gettable(L, table, key, 0);
+
+    // luaV_gettable can invoke __index and reallocate the Lua stack.
+    setobj2s(L->base + dst, value);
+}
+
+// ------------------------------------------------------------
+// SETTABLE
+// ------------------------------------------------------------
+
+void jit_set_table(void* state, void*, int table_reg, RuntimeOperandKind key_kind,
+                   uint32_t key_index, RuntimeOperandKind value_kind, uint32_t value_index)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::TObject* table = L->base + table_reg;
+
+    lua50::TObject* key = jit_resolve_operand(L, key_kind, key_index);
+
+    lua50::TObject* value = jit_resolve_operand(L, value_kind, value_index);
+
+    if (key == nullptr || value == nullptr)
+        return;
+
+    lua50::luaV_settable(L, table, key, value);
+}
+
+// ------------------------------------------------------------
+// NEWTABLE
+// ------------------------------------------------------------
+
+void jit_new_table(void* state, void*, int dst, int array_size_hint, int hash_size_hint)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::Table* table = lua50::luaH_new(L, array_size_hint, hash_size_hint);
+
+    sethvalue(L->base + dst, table);
+
+    luaC_checkGC(L);
+}
+
+// ------------------------------------------------------------
+// SELF
+// ------------------------------------------------------------
+
+void jit_self(void* state, void*, int dst, int object_reg, RuntimeOperandKind key_kind,
+              uint32_t key_index)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::TObject* object = L->base + object_reg;
+
+    lua50::TObject* key = jit_resolve_operand(L, key_kind, key_index);
+
+    if (key == nullptr)
+        return;
+
+    if (!ttisstring(key)) {
+        lua50::luaG_runerror(L, "SELF expects a string key");
+        return;
+    }
+
+    // OP_SELF also copies the receiver into A + 1.
+    setobjs2s(L->base + dst + 1, object);
+
+    const lua50::TObject* value = lua50::luaV_gettable(L, object, key, 0);
+
+    setobj2s(L->base + dst, value);
+}
+
+// ------------------------------------------------------------
+// CONCAT
+// ------------------------------------------------------------
+
+void jit_concat(void* state, void*, int dst, int first_reg, int last_reg)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    const int count = last_reg - first_reg + 1;
+
+    lua50::luaV_concat(L, count, last_reg);
+
+    // luaV_concat can invoke __concat and reallocate the stack.
+    setobjs2s(L->base + dst, L->base + first_reg);
+
+    luaC_checkGC(L);
+}
+
+// ------------------------------------------------------------
+// FORLOOP
+// ------------------------------------------------------------
+
+int jit_for_loop(void* state, void*, int base)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::StkId ra = L->base + base;
+
+    if (!ttisnumber(ra)) {
+        lua50::luaG_runerror(L, "'for' initial value must be a number");
+        return 0;
+    }
+
+    // Lua 5.0 converts numeric strings in the limit and step registers.
+    if (!ttisnumber(ra + 1) && lua50::luaV_tonumber(ra + 1, ra + 1) == nullptr) {
+        lua50::luaG_runerror(L, "'for' limit must be a number");
+        return 0;
+    }
+
+    if (!ttisnumber(ra + 2) && lua50::luaV_tonumber(ra + 2, ra + 2) == nullptr) {
+        lua50::luaG_runerror(L, "'for' step must be a number");
+        return 0;
+    }
+
+    const lua50::lua_Number step  = nvalue(ra + 2);
+    const lua50::lua_Number index = nvalue(ra) + step;
+    const lua50::lua_Number limit = nvalue(ra + 1);
+
+    if (step > 0 ? index <= limit : index >= limit) {
+        setnvalue(ra, index);
+        return 1;
+    }
+
+    return 0;
+}
+
+// ------------------------------------------------------------
+// TFORPREP
+// ------------------------------------------------------------
+
+int jit_tfor_prep(void* state, void*, int base)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::StkId ra = L->base + base;
+
+    if (ttistable(ra)) {
+        // Preserve the original table as the iterator state.
+        setobjs2s(ra + 1, ra);
+
+        // Replace A with the global next function.
+        lua50::TString* next_name = luaS_new(L, "next");
+
+        setobj2s(ra, lua50::luaH_getstr(hvalue(gt(L)), next_name));
+    }
+
+    // TFORPREP always performs its bytecode jump.
+    return 1;
+}
+
+// ------------------------------------------------------------
+// TFORLOOP
+// ------------------------------------------------------------
+
+int jit_tfor_loop(void* state, void*, int base, int c)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    const int nvars = c + 1;
+
+    lua50::StkId ra        = L->base + base;
+    lua50::StkId call_base = ra + nvars + 2;
+
+    // Push iterator, state and control variable.
+    setobjs2s(call_base, ra);
+    setobjs2s(call_base + 1, ra + 1);
+    setobjs2s(call_base + 2, ra + 2);
+
+    L->top = call_base + 3;
+
+    // Call iterator and request nvars results.
+    lua50::luaD_call(L, call_base, nvars);
+
+    L->top = L->ci->top;
+
+    // The call may have reallocated the stack. Reacquire pointers.
+    ra        = L->base + base + 2;
+    call_base = ra + nvars;
+
+    for (int i = nvars - 1; i >= 0; --i)
+        setobjs2s(ra + i, call_base + i);
+
+    // A nil first result terminates the generic loop.
+    return !ttisnil(ra);
+}
+
+// ------------------------------------------------------------
+// SETLIST / SETLISTO
+// ------------------------------------------------------------
+
+void jit_set_list(void* state, void*, int table_reg, int bx, int open)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::StkId table_value = L->base + table_reg;
+
+    if (!ttistable(table_value)) {
+        lua50::luaG_runerror(L, "SETLIST expects a table");
+        return;
+    }
+
+    lua50::Table* table = hvalue(table_value);
+
+    int count = 0;
+    int block = bx;
+
+    if (open != 0) {
+        count = static_cast<int>(L->top - table_value - 1);
+
+        // Restore the frame top after consuming open results.
+        L->top = L->ci->top;
+    } else {
+        count = (block & (LFIELDS_PER_FLUSH - 1)) + 1;
+    }
+
+    block &= ~(LFIELDS_PER_FLUSH - 1);
+
+    for (int i = 1; i <= count; ++i) {
+        lua50::TObject* destination = lua50::luaH_setnum(L, table, block + i);
+
+        lua50::TObject* source = L->base + table_reg + i;
+
+        setobj2t(destination, source);
+    }
+}
+
+// ------------------------------------------------------------
+// CLOSURE
+// ------------------------------------------------------------
+
+void jit_create_closure(void* state, void*, int dst, int prototype_index, int pc)
+{
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    lua50::LClosure* current      = jit_current_closure(L);
+    lua50::Proto*    parent_proto = current->p;
+
+    if (prototype_index < 0 || prototype_index >= parent_proto->sizep) {
+        lua50::luaG_runerror(L, "JIT child prototype index out of range");
+        return;
+    }
+
+    lua50::Proto* child_proto = parent_proto->p[prototype_index];
+
+    const int nups = child_proto->nups;
+
+    lua50::Closure* new_closure = lua50::luaF_newLclosure(L, nups, &current->g);
+
+    new_closure->l.p = child_proto;
+
+    // The instructions following OP_CLOSURE describe the captures.
+    for (int i = 0; i < nups; ++i) {
+        const lua50::Instruction capture = parent_proto->code[pc + i + 1];
+
+        const lua50::OpCode capture_op = lua50::get_opcode(capture);
+
+        const int capture_index = lua50::get_arg_b(capture);
+
+        if (capture_op == lua50::OP_GETUPVAL) {
+            if (capture_index < 0 || capture_index >= current->nupvalues) {
+                lua50::luaG_runerror(L, "JIT closure upvalue index out of range");
+                return;
+            }
+
+            new_closure->l.upvals[i] = current->upvals[capture_index];
+        } else if (capture_op == lua50::OP_MOVE) {
+            new_closure->l.upvals[i] = lua50::luaF_findupval(L, L->base + capture_index);
+        } else {
+            lua50::luaG_runerror(L, "Invalid JIT closure capture instruction");
+            return;
+        }
+    }
+
+    // Root the closure before allowing GC.
+    setclvalue(L->base + dst, new_closure);
+
+    luaC_checkGC(L);
+}
 } // namespace lua50
 } // namespace polylua
 
@@ -335,6 +838,17 @@ Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
     // tables, upvalues, loops, etc.) must retain their existing
     // initialisation here or in your existing shim initialiser.
 
+    // --------------------------------------------------------
+    // RuntimeShim callback registration
+    // --------------------------------------------------------
+
+    // Register operations.
+    m_shim.move          = &lua50::jit_move;
+    m_shim.load_constant = &lua50::jit_load_constant;
+    m_shim.set_boolean   = &lua50::jit_set_boolean;
+    m_shim.set_nil_range = &lua50::jit_set_nil_range;
+
+    // Numeric operations.
     m_shim.get_num = &lua50::jit_get_num;
     m_shim.set_num = &lua50::jit_set_num;
 
@@ -345,11 +859,38 @@ Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
     m_shim.set_integer = &lua50::jit_set_integer;
     m_shim.set_float   = &lua50::jit_set_float;
 
-    // Control-flow callbacks.
+    // Comparisons and conditions.
+    m_shim.compare   = &lua50::jit_compare;
+    m_shim.is_truthy = &lua50::jit_is_truthy;
+
+    // Upvalues.
+    m_shim.get_upvalue    = &lua50::jit_get_upvalue;
+    m_shim.set_upvalue    = &lua50::jit_set_upvalue;
+    m_shim.close_upvalues = &lua50::jit_close_upvalues;
+
+    // Globals and tables.
+    m_shim.get_global = &lua50::jit_get_global;
+    m_shim.set_global = &lua50::jit_set_global;
+    m_shim.get_table  = &lua50::jit_get_table;
+    m_shim.set_table  = &lua50::jit_set_table;
+    m_shim.new_table  = &lua50::jit_new_table;
+    m_shim.self       = &lua50::jit_self;
+    m_shim.concat     = &lua50::jit_concat;
+
+    // Calls and returns.
     m_shim.save_pc   = &jit_save_pc;
     m_shim.call      = &jit_call;
     m_shim.tail_call = &jit_tail_call;
     m_shim.ret       = &jit_return;
+
+    // Loops.
+    m_shim.for_loop  = &lua50::jit_for_loop;
+    m_shim.tfor_loop = &lua50::jit_tfor_loop;
+    m_shim.tfor_prep = &lua50::jit_tfor_prep;
+
+    // Other operations.
+    m_shim.set_list       = &lua50::jit_set_list;
+    m_shim.create_closure = &lua50::jit_create_closure;
 }
 
 Lua50Host::~Lua50Host()
@@ -639,7 +1180,6 @@ CompiledLuaFn Lua50Host::on_function_entry(lua50::lua_State* L, lua50::Proto* pr
 
     std::string error;
 
-    // IMPORTANT: use the Proto overload.
     BytecodeChunk chunk = get_bytecode(proto, &error);
 
     if (chunk.code.empty())
@@ -647,7 +1187,18 @@ CompiledLuaFn Lua50Host::on_function_entry(lua50::lua_State* L, lua50::Proto* pr
 
     entry.function = p_translator->compile_jit(chunk, &error);
 
+    if (entry.function != nullptr) {
+        ++m_successful_jit_compilations;
+    } else {
+        return nullptr;   
+    }
+
     return entry.function;
+}
+
+std::size_t Lua50Host::successful_jit_compilations() const noexcept
+{
+    return m_successful_jit_compilations;
 }
 
 } // namespace polylua
@@ -711,13 +1262,47 @@ frameentry:
                 const RuntimeShim& shim = host->runtime_shim();
 
                 // Validate callbacks used by the arithmetic/return JIT path.
-                assert(shim.save_pc != nullptr);
+                assert(shim.move != nullptr);
+                assert(shim.load_constant != nullptr);
+                assert(shim.set_boolean != nullptr);
+                assert(shim.set_nil_range != nullptr);
+
+                assert(shim.get_num != nullptr);
+                assert(shim.set_num != nullptr);
+
                 assert(shim.get_number_kind != nullptr);
                 assert(shim.get_integer != nullptr);
                 assert(shim.get_float != nullptr);
                 assert(shim.set_integer != nullptr);
                 assert(shim.set_float != nullptr);
+
+                assert(shim.compare != nullptr);
+                assert(shim.is_truthy != nullptr);
+
+                assert(shim.get_upvalue != nullptr);
+                assert(shim.set_upvalue != nullptr);
+                assert(shim.close_upvalues != nullptr);
+
+                assert(shim.get_global != nullptr);
+                assert(shim.set_global != nullptr);
+                assert(shim.get_table != nullptr);
+                assert(shim.set_table != nullptr);
+                assert(shim.new_table != nullptr);
+                assert(shim.self != nullptr);
+                assert(shim.concat != nullptr);
+
+                assert(shim.call != nullptr);
+                assert(shim.tail_call != nullptr);
                 assert(shim.ret != nullptr);
+
+                assert(shim.for_loop != nullptr);
+                assert(shim.tfor_loop != nullptr);
+                assert(shim.tfor_prep != nullptr);
+
+                assert(shim.set_list != nullptr);
+                assert(shim.create_closure != nullptr);
+
+                assert(shim.save_pc != nullptr);
 
                 StkId first_result = static_cast<StkId>(compiled(static_cast<void*>(L),
                                                                  static_cast<const void*>(&shim),
