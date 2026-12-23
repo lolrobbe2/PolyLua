@@ -23,8 +23,9 @@ public:
                               std::string*         out_error = nullptr) override;
 private:
     RuntimeOperand decode_rk(int operand);
+    bool           validate_chunk(const BytecodeChunk& chunk, std::string* out_error) const;
 
-private:
+    private:
     // Common register operations
     asmjit::Error emit_move(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
                             const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int dst,

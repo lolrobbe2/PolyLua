@@ -4,7 +4,7 @@
 #include <translator/translator_base.hpp>
 #include <cstddef>
 #include <utility>
-
+#include <limits>
 namespace polylua {
 
 class AsmJitX64TranslatorBase : public AsmJitTranslatorBase
@@ -17,21 +17,36 @@ protected:
                                     size_t callback_offset, const asmjit::FuncSignature& signature,
                                     asmjit::InvokeNode*& invoke, Args&&... args) const
     {
-        asmjit::Error err =
-            cc.invoke(asmjit::Out(invoke),
-                      asmjit::x86::ptr(shim, static_cast<int32_t>(callback_offset)), signature);
+        using namespace asmjit;
 
-        if (err != asmjit::kErrorOk)
+        if (callback_offset > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            return Error::kInvalidArgument;
+        }
+
+        // Load the callback pointer from RuntimeShim.
+        x86::Gp callback = cc.new_gp_ptr();
+
+        Error err = cc.mov(callback, x86::ptr(shim, static_cast<int32_t>(callback_offset)));
+
+        if (err != kErrorOk)
             return err;
 
+        // Create indirect function invocation.
+        err = cc.invoke(Out(invoke), callback, signature);
+
+        if (err != kErrorOk)
+            return err;
+
+        // Common arguments.
         invoke->set_arg(0, L);
         invoke->set_arg(1, ci);
 
+        // Callback-specific arguments.
         uint32_t index = 2;
 
         (invoke->set_arg(index++, std::forward<Args>(args)), ...);
 
-        return asmjit::kErrorOk;
+        return kErrorOk;
     }
 };
 

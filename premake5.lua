@@ -85,7 +85,10 @@ project "PolyLuaTranslator"
         "translator/**.cpp"
     }
     removefiles {
-        "translator/tests/**.cpp"
+        "translator/tests/**.cpp",
+        "translator/tests/**.hpp",
+        "translator/benchmarks/**.cpp",
+        "translator/benchmarks/**.hpp"
     }
     links { "AsmJit" }
 
@@ -162,57 +165,54 @@ group "Benchmarks"
 
 project "PolyLuaTranslator_Benchmarks"
     kind "ConsoleApp"
-    defines {
-        "ASMJIT_STATIC",
-        "BENCHMARK_STATIC_DEFINE"
-    }
+    defines { "ASMJIT_STATIC" }
 
     includedirs {
         ".",
         "third_party",
         "third_party/asmjit",
-        "third_party/benchmark/include"
+        "third_party/catch2/src",
+        "third_party/catch2_config"
     }
 
     files {
         "translator/benchmarks/**.cpp",
         "translator/benchmarks/**.hpp",
-        "benchmarks/benchmark_main.cpp"
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
 
     links {
         "PolyLuaTranslator",
         "PolyLuaHost50",
         "AsmJit",
-        "benchmark"
+        "Catch2"
     }
 
 
 project "PolyLuaHost50_Benchmarks"
     kind "ConsoleApp"
-    defines {
-        "ASMJIT_STATIC",
-        "BENCHMARK_STATIC_DEFINE"
-    }
+    defines { "ASMJIT_STATIC" }
 
     includedirs {
         ".",
         "third_party",
         "third_party/asmjit",
-        "third_party/benchmark/include"
+        "third_party/catch2/src",
+        "third_party/catch2_config"
     }
 
     files {
         "adapters/lua50/benchmarks/**.cpp",
         "adapters/lua50/benchmarks/**.hpp",
-        "benchmarks/benchmark_main.cpp"
+
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
 
     links {
         "PolyLuaTranslator",
         "PolyLuaHost50",
         "AsmJit",
-        "benchmark"
+        "Catch2"
     }
 
 group ""

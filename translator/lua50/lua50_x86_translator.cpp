@@ -6,10 +6,78 @@
 #include <translator/lua50/lua50_x86_translator.hpp>
 
 namespace polylua {
+namespace {
+
+static_assert(std::is_standard_layout_v<lua50::TObject>);
+static_assert(std::is_standard_layout_v<lua50::lua_State>);
+static_assert(sizeof(lua50::lua_Number) == sizeof(double));
+
+asmjit::Error emit_register_address(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L, int reg,
+                                    asmjit::x86::Gp& address)
+{
+    using namespace asmjit;
+
+    if (reg < 0)
+        return Error::kInvalidArgument;
+
+    const std::size_t offset = static_cast<std::size_t>(reg) * sizeof(lua50::TObject);
+
+    if (offset > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+        return Error::kInvalidArgument;
+    }
+
+    x86::Gp base = cc.new_gp_ptr();
+    address      = cc.new_gp_ptr();
+
+    Error err = cc.mov(base, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, base))));
+
+    if (err != kErrorOk)
+        return err;
+
+    return cc.lea(address, x86::ptr(base, static_cast<int32_t>(offset)));
+}
+
+
+bool needs_pc_update(lua50::OpCode op) noexcept
+{
+    switch (op) {
+    case lua50::OP_GETUPVAL:
+    case lua50::OP_SETUPVAL:
+    case lua50::OP_ADD:
+    case lua50::OP_SUB:
+    case lua50::OP_MUL:
+    case lua50::OP_DIV:
+    case lua50::OP_POW:
+    case lua50::OP_UNM:
+    case lua50::OP_FORLOOP:
+    case lua50::OP_TFORPREP:
+    case lua50::OP_TFORLOOP:
+    case lua50::OP_GETGLOBAL:
+    case lua50::OP_SETGLOBAL:
+    case lua50::OP_GETTABLE:
+    case lua50::OP_SETTABLE:
+    case lua50::OP_NEWTABLE:
+    case lua50::OP_SELF:
+    case lua50::OP_CONCAT:
+    case lua50::OP_EQ:
+    case lua50::OP_LT:
+    case lua50::OP_LE:
+    case lua50::OP_SETLIST:
+    case lua50::OP_SETLISTO:
+    case lua50::OP_CLOSURE:
+        return true;
+
+    default:
+        return false;
+    }
+
+}
+} // namespace
 Lua50X64Translator::Lua50X64Translator(asmjit::JitRuntime& runtime)
     : AsmJitX64TranslatorBase(runtime)
 {
 }
+
 CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::string* out_error)
 {
     using namespace asmjit;
@@ -71,19 +139,21 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         }
         InvokeNode* save_pc_invoke = nullptr;
 
-        err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
-                                FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
-                                Imm(static_cast<int>(pc + 1)));
-
-        if (err != Error::kOk) {
-            if (out_error)
-                *out_error = stringify_error(err);
-
-            return nullptr;
-        }
+      
         lua50::Instruction inst = chunk.code[pc];
 
         lua50::OpCode op = lua50::get_opcode(inst);
+
+        if (needs_pc_update(op)) {
+            InvokeNode* invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                                    FuncSignature::build<void, void*, void*, int>(), invoke,
+                                    Imm(static_cast<int>(pc + 1)));
+
+            if (err != Error::kOk)
+                return nullptr;
+        }
 
         int a  = lua50::get_arg_a(inst);
         int b  = lua50::get_arg_b(inst);
@@ -770,6 +840,11 @@ RuntimeOperand Lua50X64Translator::decode_rk(int operand)
     return {RuntimeOperandKind::Constant, static_cast<uint32_t>(operand - MAXSTACK)};
 }
 
+bool Lua50X64Translator::validate_chunk(const BytecodeChunk& chunk, std::string* out_error) const
+{
+    return false;
+}
+
 asmjit::Error Lua50X64Translator::emit_move(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
                                             const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
                                             int dst, int src)
@@ -865,35 +940,36 @@ Lua50X64Translator::emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmj
         return err;
 
     // Emit native x64 arithmetic.
+    // Emit native x64 arithmetic in-place.
     switch (op) {
     case lua50::OP_ADD:
-        err = emit_add(cc, dst, lhs, rhs);
+        err = cc.addsd(lhs, rhs);
         break;
 
     case lua50::OP_SUB:
-        err = emit_sub(cc, dst, lhs, rhs);
+        err = cc.subsd(lhs, rhs);
         break;
 
     case lua50::OP_MUL:
-        err = emit_mul(cc, dst, lhs, rhs);
+        err = cc.mulsd(lhs, rhs);
         break;
 
     case lua50::OP_DIV:
-        err = emit_div(cc, dst, lhs, rhs);
+        err = cc.divsd(lhs, rhs);
         break;
 
     case lua50::OP_POW:
-        err = emit_pow(cc, dst, lhs, rhs);
+        err = emit_pow(cc, lhs, lhs, rhs);
         break;
 
     default:
-        return asmjit::Error::kInvalidArgument;
+        return Error::kInvalidArgument;
     }
 
     if (err != kErrorOk)
         return err;
 
-    return emit_store_register(cc, L, shim, ci, dst_reg, dst);
+    return emit_store_register(cc, L, shim, ci, dst_reg, lhs);
 }
 #pragma region ASMJIT_EMIT
 asmjit::Error Lua50X64Translator::emit_load_register(asmjit::x86::Compiler& cc,
@@ -904,21 +980,73 @@ asmjit::Error Lua50X64Translator::emit_load_register(asmjit::x86::Compiler& cc,
 {
     using namespace asmjit;
 
-    InvokeNode* invoke = nullptr;
+    Label callback_path = cc.new_label();
+    Label done          = cc.new_label();
 
-    Error err = cc.invoke(Out(invoke), x86::ptr(shim, offsetof(RuntimeShim, get_num)),
-                          FuncSignature::build<double, void*, void*, int>());
+    Error err = cc.test(L, L);
 
     if (err != kErrorOk)
         return err;
 
-    invoke->set_arg(0, L);
-    invoke->set_arg(1, ci);
-    invoke->set_arg(2, Imm(reg));
+    // Synthetic translator tests pass a null Lua state.
+    err = cc.jz(callback_path);
+
+    if (err != kErrorOk)
+        return err;
+
+    x86::Gp address = cc.new_gp_ptr();
+    x86::Gp tag     = cc.new_gp32();
+
+    err = emit_register_address(cc, L, reg, address);
+
+    if (err != kErrorOk)
+        return err;
+
+    // Check TObject::tt.
+    err = cc.mov(tag, x86::dword_ptr(address, offsetof(lua50::TObject, tt)));
+
+    if (err != kErrorOk)
+        return err;
+
+    err = cc.cmp(tag, Imm(LUA_TNUMBER));
+
+    if (err != kErrorOk)
+        return err;
+
+    // Non-numbers use the existing fallback.
+    err = cc.jne(callback_path);
+
+    if (err != kErrorOk)
+        return err;
+
+    // Directly load TObject::value.n.
+    err = cc.movsd(dst, x86::qword_ptr(address, offsetof(lua50::TObject, value)));
+
+    if (err != kErrorOk)
+        return err;
+
+    err = cc.jmp(done);
+
+    if (err != kErrorOk)
+        return err;
+
+    // Fallback: existing runtime callback.
+    err = cc.bind(callback_path);
+
+    if (err != kErrorOk)
+        return err;
+
+    InvokeNode* invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, get_num),
+                            FuncSignature::build<double, void*, void*, int>(), invoke, Imm(reg));
+
+    if (err != kErrorOk)
+        return err;
 
     invoke->set_ret(0, dst);
 
-    return kErrorOk;
+    return cc.bind(done);
 }
 asmjit::Error Lua50X64Translator::emit_store_register(asmjit::x86::Compiler& cc,
                                                       const asmjit::x86::Gp& L,
@@ -928,20 +1056,59 @@ asmjit::Error Lua50X64Translator::emit_store_register(asmjit::x86::Compiler& cc,
 {
     using namespace asmjit;
 
-    InvokeNode* invoke = nullptr;
+    Label callback_path = cc.new_label();
+    Label done          = cc.new_label();
 
-    Error err = cc.invoke(Out(invoke), x86::ptr(shim, offsetof(RuntimeShim, set_num)),
-                          FuncSignature::build<void, void*, void*, int, double>());
+    Error err = cc.test(L, L);
 
     if (err != kErrorOk)
         return err;
 
-    invoke->set_arg(0, L);
-    invoke->set_arg(1, ci);
-    invoke->set_arg(2, Imm(reg));
-    invoke->set_arg(3, src);
+    // Synthetic translator tests pass a null Lua state.
+    err = cc.jz(callback_path);
 
-    return kErrorOk;
+    if (err != kErrorOk)
+        return err;
+
+    x86::Gp address = cc.new_gp_ptr();
+
+    err = emit_register_address(cc, L, reg, address);
+
+    if (err != kErrorOk)
+        return err;
+
+    // Equivalent to setnvalue().
+    err = cc.mov(x86::dword_ptr(address, offsetof(lua50::TObject, tt)), Imm(LUA_TNUMBER));
+
+    if (err != kErrorOk)
+        return err;
+
+    err = cc.movsd(x86::qword_ptr(address, offsetof(lua50::TObject, value)), src);
+
+    if (err != kErrorOk)
+        return err;
+
+    err = cc.jmp(done);
+
+    if (err != kErrorOk)
+        return err;
+
+    // Fallback for synthetic translator tests.
+    err = cc.bind(callback_path);
+
+    if (err != kErrorOk)
+        return err;
+
+    InvokeNode* invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_num),
+                            FuncSignature::build<void, void*, void*, int, double>(), invoke,
+                            Imm(reg), src);
+
+    if (err != kErrorOk)
+        return err;
+
+    return cc.bind(done);
 }
 asmjit::Error Lua50X64Translator::emit_load_constant(asmjit::x86::Compiler& cc, double value,
                                                      const asmjit::x86::Vec& dst)

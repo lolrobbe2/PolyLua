@@ -67,99 +67,98 @@ void luaF_freeproto_jit(lua_State* L, Proto* proto)
     luaF_freeproto(L, proto);
 }
 // ============================================================
+// Common runtime helpers
+// ============================================================
+
+static lua_State* jit_state(void* state) noexcept
+{
+    return static_cast<lua_State*>(state);
+}
+
+static StkId jit_register(lua_State* L, int reg) noexcept
+{
+    return L->base + reg;
+}
+
+static bool jit_read_number(lua_State* L, int reg, double& result) noexcept
+{
+    const TObject* value = jit_register(L, reg);
+
+    if (!ttisnumber(value)) {
+        result = 0.0;
+        return false;
+    }
+
+    result = static_cast<double>(nvalue(value));
+    return true;
+}
+
+static bool jit_is_integer(double number) noexcept
+{
+    constexpr double MinInteger          = -9223372036854775808.0;
+    constexpr double MaxIntegerExclusive = 9223372036854775808.0;
+
+    return std::isfinite(number) && std::trunc(number) == number && number >= MinInteger &&
+           number < MaxIntegerExclusive;
+}
+
+static void jit_write_number(lua_State* L, int reg, lua_Number value)
+{
+    setnvalue(jit_register(L, reg), value);
+}
+
+// ============================================================
 // Numeric runtime callbacks
 // ============================================================
 
-double jit_get_num(void* state, void*, int reg)
+double jit_get_number(void* state, void*, int reg)
 {
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
-
-    const lua50::TObject* value = L->base + reg;
-
-    if (!ttisnumber(value))
-        return 0.0;
-
-    return static_cast<double>(nvalue(value));
-}
-
-void jit_set_num(void* state, void*, int reg, double value)
-{
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
-
-    setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
+    double result = 0.0;
+    jit_read_number(jit_state(state), reg, result);
+    return result;
 }
 
 RuntimeNumberKind jit_get_number_kind(void* state, void*, int reg)
 {
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+    double number = 0.0;
 
-    const lua50::TObject* value = L->base + reg;
-
-    if (!ttisnumber(value))
+    if (!jit_read_number(jit_state(state), reg, number))
         return RuntimeNumberKind::NotNumber;
 
-    const double number = static_cast<double>(nvalue(value));
-
-    // Lua 5.0 uses lua_Number (normally double).
-    // We classify exactly integral, representable values as integers.
-    constexpr double MinInteger          = -9223372036854775808.0;
-    constexpr double MaxIntegerExclusive = 9223372036854775808.0;
-
-    if (std::isfinite(number) && std::trunc(number) == number && number >= MinInteger &&
-        number < MaxIntegerExclusive) {
-        return RuntimeNumberKind::Integer;
-    }
-
-    return RuntimeNumberKind::Float;
+    return jit_is_integer(number) ? RuntimeNumberKind::Integer : RuntimeNumberKind::Float;
 }
 
 int64_t jit_get_integer(void* state, void*, int reg)
 {
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+    double number = 0.0;
 
-    const lua50::TObject* value = L->base + reg;
-
-    if (!ttisnumber(value))
+    if (!jit_read_number(jit_state(state), reg, number))
         return 0;
 
-    const double number = static_cast<double>(nvalue(value));
-
-    constexpr double MinInteger          = -9223372036854775808.0;
-    constexpr double MaxIntegerExclusive = 9223372036854775808.0;
-
-    if (!std::isfinite(number) || std::trunc(number) != number || number < MinInteger ||
-        number >= MaxIntegerExclusive) {
+    if (!jit_is_integer(number))
         return 0;
-    }
 
     return static_cast<int64_t>(number);
 }
 
 double jit_get_float(void* state, void*, int reg)
 {
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+    return jit_get_number(state, nullptr, reg);
+}
 
-    const lua50::TObject* value = L->base + reg;
-
-    if (!ttisnumber(value))
-        return 0.0;
-
-    return static_cast<double>(nvalue(value));
+void jit_set_number(void* state, void*, int reg, double value)
+{
+    jit_write_number(jit_state(state), reg, static_cast<lua_Number>(value));
 }
 
 void jit_set_integer(void* state, void*, int reg, int64_t value)
 {
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
-
-    // Lua 5.0 stores numbers using lua_Number.
-    setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
+    jit_write_number(jit_state(state), reg, static_cast<lua_Number>(value));
 }
 
 void jit_set_float(void* state, void*, int reg, double value)
 {
-    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
-
-    setnvalue(L->base + reg, static_cast<lua50::lua_Number>(value));
+    jit_set_number(state, nullptr, reg, value);
 }
 
 // ------------------------------------------------------------
@@ -175,23 +174,10 @@ lua50::TObject* jit_resolve_operand(lua50::lua_State* L, RuntimeOperandKind kind
 {
     switch (kind) {
     case RuntimeOperandKind::Register:
-        if (index >= static_cast<uint32_t>(L->ci->top - L->base)) {
-            lua50::luaG_runerror(L, "JIT register index out of range");
-            return nullptr;
-        }
-
         return L->base + index;
 
-    case RuntimeOperandKind::Constant: {
-        lua50::LClosure* closure = jit_current_closure(L);
-
-        if (index >= static_cast<uint32_t>(closure->p->sizek)) {
-            lua50::luaG_runerror(L, "JIT constant index out of range");
-            return nullptr;
-        }
-
-        return closure->p->k + index;
-    }
+    case RuntimeOperandKind::Constant:
+        return jit_current_closure(L)->p->k + index;
 
     default:
         lua50::luaG_runerror(L, "Invalid JIT operand");
@@ -256,9 +242,6 @@ int jit_compare(void* state, void*, RuntimeCompareOp op, RuntimeOperandKind lhs_
 
     lua50::TObject* lhs = jit_resolve_operand(L, lhs_kind, lhs_index);
     lua50::TObject* rhs = jit_resolve_operand(L, rhs_kind, rhs_index);
-
-    if (lhs == nullptr || rhs == nullptr)
-        return 0;
 
     switch (op) {
     case RuntimeCompareOp::Equal:
@@ -382,9 +365,6 @@ void jit_get_table(void* state, void*, int dst, int table_reg, RuntimeOperandKin
 
     lua50::TObject* key = jit_resolve_operand(L, key_kind, key_index);
 
-    if (key == nullptr)
-        return;
-
     const lua50::TObject* value = lua50::luaV_gettable(L, table, key, 0);
 
     // luaV_gettable can invoke __index and reallocate the Lua stack.
@@ -405,9 +385,6 @@ void jit_set_table(void* state, void*, int table_reg, RuntimeOperandKind key_kin
     lua50::TObject* key = jit_resolve_operand(L, key_kind, key_index);
 
     lua50::TObject* value = jit_resolve_operand(L, value_kind, value_index);
-
-    if (key == nullptr || value == nullptr)
-        return;
 
     lua50::luaV_settable(L, table, key, value);
 }
@@ -439,9 +416,6 @@ void jit_self(void* state, void*, int dst, int object_reg, RuntimeOperandKind ke
     lua50::TObject* object = L->base + object_reg;
 
     lua50::TObject* key = jit_resolve_operand(L, key_kind, key_index);
-
-    if (key == nullptr)
-        return;
 
     if (!ttisstring(key)) {
         lua50::luaG_runerror(L, "SELF expects a string key");
@@ -815,8 +789,83 @@ lua50::lua_State* get_main_state(lua50::lua_State* state) noexcept
     return state->l_G->mainthread;
 }
 
-} // namespace
+RuntimeShim make_lua50_runtime_shim()
+{
+    RuntimeShim shim{};
 
+    // Register operations
+    shim.move          = &lua50::jit_move;
+    shim.load_constant = &lua50::jit_load_constant;
+    shim.set_boolean   = &lua50::jit_set_boolean;
+    shim.set_nil_range = &lua50::jit_set_nil_range;
+
+    // Numeric operations.
+    shim.get_num = &lua50::jit_get_number;
+    shim.set_num = &lua50::jit_set_number;
+
+    shim.get_number_kind = &lua50::jit_get_number_kind;
+    shim.get_integer     = &lua50::jit_get_integer;
+    shim.get_float       = &lua50::jit_get_float;
+
+    shim.set_integer = &lua50::jit_set_integer;
+    shim.set_float   = &lua50::jit_set_float;
+
+    // Comparisons and conditions.
+    shim.compare   = &lua50::jit_compare;
+    shim.is_truthy = &lua50::jit_is_truthy;
+
+    // Upvalues.
+    shim.get_upvalue    = &lua50::jit_get_upvalue;
+    shim.set_upvalue    = &lua50::jit_set_upvalue;
+    shim.close_upvalues = &lua50::jit_close_upvalues;
+
+    // Globals and tables.
+    shim.get_global = &lua50::jit_get_global;
+    shim.set_global = &lua50::jit_set_global;
+    shim.get_table  = &lua50::jit_get_table;
+    shim.set_table  = &lua50::jit_set_table;
+    shim.new_table  = &lua50::jit_new_table;
+    shim.self       = &lua50::jit_self;
+    shim.concat     = &lua50::jit_concat;
+
+    // Calls and returns.
+    shim.save_pc   = &jit_save_pc;
+    shim.call      = &jit_call;
+    shim.tail_call = &jit_tail_call;
+    shim.ret       = &jit_return;
+
+    // Loops.
+    shim.for_loop  = &lua50::jit_for_loop;
+    shim.tfor_loop = &lua50::jit_tfor_loop;
+    shim.tfor_prep = &lua50::jit_tfor_prep;
+
+    // Other operations.
+    shim.set_list       = &lua50::jit_set_list;
+    shim.create_closure = &lua50::jit_create_closure;
+
+    return shim;
+}
+class LuaStackRestore
+{
+public:
+    explicit LuaStackRestore(lua50::lua_State* state) noexcept
+        : L_(state), top_(lua50::lua_gettop(state))
+    {
+    }
+
+    ~LuaStackRestore() noexcept
+    {
+        lua50::lua_settop(L_, top_);
+    }
+
+    LuaStackRestore(const LuaStackRestore&)            = delete;
+    LuaStackRestore& operator=(const LuaStackRestore&) = delete;
+
+private:
+    lua50::lua_State* L_;
+    int               top_;
+};
+} // namespace
 // ============================================================
 // Lua50Host
 // ============================================================
@@ -824,73 +873,22 @@ lua50::lua_State* get_main_state(lua50::lua_State* state) noexcept
 Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
     : L_(lua50::lua_open()), m_jit_threshold(threshold)
 {
-    // Factory signature:
-    // create_translator(LuaVersion, TargetArch, JitRuntime&)
+    m_shim       = make_lua50_runtime_shim();
+
+    assert(m_shim.move && m_shim.load_constant && m_shim.set_boolean && m_shim.set_nil_range &&
+           m_shim.get_num && m_shim.set_num && m_shim.get_number_kind && m_shim.get_integer &&
+           m_shim.get_float && m_shim.set_integer && m_shim.set_float && m_shim.compare &&
+           m_shim.is_truthy && m_shim.get_upvalue && m_shim.set_upvalue && m_shim.close_upvalues &&
+           m_shim.get_global && m_shim.set_global && m_shim.get_table && m_shim.set_table &&
+           m_shim.new_table && m_shim.self && m_shim.concat && m_shim.call && m_shim.tail_call &&
+           m_shim.ret && m_shim.save_pc && m_shim.for_loop && m_shim.tfor_loop &&
+           m_shim.tfor_prep && m_shim.set_list && m_shim.create_closure &&
+           "Lua 5.0 RuntimeShim contains null callbacks");
+
     p_translator = create_translator(LuaVersion::Lua50, m_runtime, arch);
 
-    // Register the host while the Lua state is alive.
     if (L_ != nullptr)
         host_registry().emplace(L_, this);
-
-    // Register the JIT callbacks implemented in this translation unit.
-    //
-    // Other RuntimeShim callbacks (move, load_constant, arithmetic,
-    // tables, upvalues, loops, etc.) must retain their existing
-    // initialisation here or in your existing shim initialiser.
-
-    // --------------------------------------------------------
-    // RuntimeShim callback registration
-    // --------------------------------------------------------
-
-    // Register operations.
-    m_shim.move          = &lua50::jit_move;
-    m_shim.load_constant = &lua50::jit_load_constant;
-    m_shim.set_boolean   = &lua50::jit_set_boolean;
-    m_shim.set_nil_range = &lua50::jit_set_nil_range;
-
-    // Numeric operations.
-    m_shim.get_num = &lua50::jit_get_num;
-    m_shim.set_num = &lua50::jit_set_num;
-
-    m_shim.get_number_kind = &lua50::jit_get_number_kind;
-    m_shim.get_integer     = &lua50::jit_get_integer;
-    m_shim.get_float       = &lua50::jit_get_float;
-
-    m_shim.set_integer = &lua50::jit_set_integer;
-    m_shim.set_float   = &lua50::jit_set_float;
-
-    // Comparisons and conditions.
-    m_shim.compare   = &lua50::jit_compare;
-    m_shim.is_truthy = &lua50::jit_is_truthy;
-
-    // Upvalues.
-    m_shim.get_upvalue    = &lua50::jit_get_upvalue;
-    m_shim.set_upvalue    = &lua50::jit_set_upvalue;
-    m_shim.close_upvalues = &lua50::jit_close_upvalues;
-
-    // Globals and tables.
-    m_shim.get_global = &lua50::jit_get_global;
-    m_shim.set_global = &lua50::jit_set_global;
-    m_shim.get_table  = &lua50::jit_get_table;
-    m_shim.set_table  = &lua50::jit_set_table;
-    m_shim.new_table  = &lua50::jit_new_table;
-    m_shim.self       = &lua50::jit_self;
-    m_shim.concat     = &lua50::jit_concat;
-
-    // Calls and returns.
-    m_shim.save_pc   = &jit_save_pc;
-    m_shim.call      = &jit_call;
-    m_shim.tail_call = &jit_tail_call;
-    m_shim.ret       = &jit_return;
-
-    // Loops.
-    m_shim.for_loop  = &lua50::jit_for_loop;
-    m_shim.tfor_loop = &lua50::jit_tfor_loop;
-    m_shim.tfor_prep = &lua50::jit_tfor_prep;
-
-    // Other operations.
-    m_shim.set_list       = &lua50::jit_set_list;
-    m_shim.create_closure = &lua50::jit_create_closure;
 }
 
 Lua50Host::~Lua50Host()
@@ -954,61 +952,40 @@ BytecodeChunk Lua50Host::get_bytecode(std::string_view code)
 
 BytecodeChunk Lua50Host::get_bytecode(std::string_view code, std::string* out_error)
 {
-    if (out_error != nullptr)
+    if (out_error)
         out_error->clear();
 
-    if (L_ == nullptr) {
-        if (out_error != nullptr)
+    if (!L_) {
+        if (out_error)
             *out_error = "Lua state is null";
 
         return {};
     }
 
-    const int initial_top = lua50::lua_gettop(L_);
+    LuaStackRestore stack_restore(L_);
 
-    // Empty string_views may have a null data pointer.
     const char* source = code.empty() ? "" : code.data();
 
     const int status = lua50::luaL_loadbuffer(L_, source, code.size(), "chunk");
 
     if (status != 0) {
-        if (out_error != nullptr) {
+        if (out_error) {
             const char* message = lua50::lua_tostring(L_, -1);
 
-            if (message != nullptr) {
-                const size_t length = lua50::lua_strlen(L_, -1);
-                out_error->assign(message, length);
-            } else {
-                *out_error = "Lua failed to compile the source";
-            }
+            *out_error = message ? std::string(message, lua50::lua_strlen(L_, -1))
+                                 : "Lua failed to compile the source";
         }
 
-        lua50::lua_settop(L_, initial_top);
         return {};
     }
 
-    // luaL_loadbuffer leaves the compiled closure on the stack.
+    // Successful luaL_loadbuffer guarantees a Lua closure.
     lua50::TObject* function = L_->top - 1;
 
-    // These are Lua internal macros: do NOT namespace-prefix them.
-    if (!ttisfunction(function) || clvalue(function)->c.isC) {
-        if (out_error != nullptr)
-            *out_error = "Lua compiler did not produce a Lua closure";
+    assert(ttisfunction(function));
+    assert(!clvalue(function)->c.isC);
 
-        lua50::lua_settop(L_, initial_top);
-        return {};
-    }
-
-    const lua50::Proto* proto = clvalue(function)->l.p;
-
-    // Extract the already-compiled Proto.
-    // This calls get_bytecode(const lua50::Proto*, std::string*).
-    BytecodeChunk chunk = get_bytecode(proto, out_error);
-
-    // Restore the Lua stack.
-    lua50::lua_settop(L_, initial_top);
-
-    return chunk;
+    return get_bytecode(clvalue(function)->l.p, out_error);
 }
 
 // ============================================================
@@ -1024,60 +1001,34 @@ BytecodeChunk Lua50Host::get_bytecode(std::string_view code, std::string* out_er
 
 BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* out_error)
 {
-    if (out_error != nullptr)
+    if (out_error)
         out_error->clear();
 
-    if (proto == nullptr) {
-        if (out_error != nullptr)
+    if (!proto) {
+        if (out_error)
             *out_error = "Cannot extract bytecode from a null Proto";
 
         return {};
     }
 
-    // Validate prototype arrays.
-    if (proto->sizecode < 0 || proto->sizek < 0 || proto->sizep < 0 ||
-        (proto->sizecode > 0 && proto->code == nullptr) ||
-        (proto->sizek > 0 && proto->k == nullptr) || (proto->sizep > 0 && proto->p == nullptr)) {
-        if (out_error != nullptr)
-            *out_error = "Invalid Lua 5.0 Proto";
-
-        return {};
-    }
     if (proto->sizecode == 0) {
-        if (out_error != nullptr) {
-            *out_error = "Proto has no instructions. sizecode=" + std::to_string(proto->sizecode) +
-                         ", sizek=" + std::to_string(proto->sizek) +
-                         ", sizep=" + std::to_string(proto->sizep);
-        }
+        if (out_error)
+            *out_error = "Proto has no instructions";
 
         return {};
     }
+
     BytecodeChunk chunk{};
 
     chunk.version    = LuaVersion::Lua50;
     chunk.max_stack  = proto->maxstacksize;
     chunk.num_params = proto->numparams;
 
-    // --------------------------------------------------------
     // Instructions
-    // --------------------------------------------------------
+    chunk.code.assign(proto->code, proto->code + proto->sizecode);
 
-    if (proto->sizecode > 0) {
-        chunk.code.assign(proto->code, proto->code + proto->sizecode);
-    }
-
-    if (chunk.code.size() != static_cast<size_t>(proto->sizecode)) {
-        if (out_error != nullptr)
-            *out_error = "Instruction extraction size mismatch";
-
-        return {};
-    }
-
-    // --------------------------------------------------------
     // Constants
-    // --------------------------------------------------------
-
-    chunk.constants.reserve(static_cast<size_t>(proto->sizek));
+    chunk.constants.reserve(proto->sizek);
 
     for (int i = 0; i < proto->sizek; ++i) {
         const lua50::TObject* constant = &proto->k[i];
@@ -1093,7 +1044,7 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
 
             chunk.constants.emplace_back(std::string(svalue(constant), string->tsv.len));
         } else {
-            if (out_error != nullptr) {
+            if (out_error) {
                 *out_error = "Unsupported Lua 5.0 constant type at index " + std::to_string(i);
             }
 
@@ -1101,31 +1052,17 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
         }
     }
 
-
-        
-    // --------------------------------------------------------
     // Child prototype metadata
-    // --------------------------------------------------------
-
-    chunk.prototype_upvalue_counts.reserve(static_cast<size_t>(proto->sizep));
+    chunk.prototype_upvalue_counts.reserve(proto->sizep);
 
     for (int i = 0; i < proto->sizep; ++i) {
         const lua50::Proto* child = proto->p[i];
 
-        if (child == nullptr) {
-            if (out_error != nullptr) {
-                *out_error =
-                    "Lua 5.0 Proto contains a null child prototype at index " + std::to_string(i);
-            }
+        assert(child != nullptr);
 
-            return {};
-        }
-
-        // Zero is a valid upvalue count.
         chunk.prototype_upvalue_counts.push_back(child->nups);
     }
-    if (chunk.code.empty() && out_error != nullptr)
-        *out_error = "Proto extraction produced an empty instruction vector";
+
     return chunk;
 }
 
@@ -1267,49 +1204,6 @@ frameentry:
 
             if (compiled != nullptr) {
                 const RuntimeShim& shim = host->runtime_shim();
-
-                // Validate callbacks used by the arithmetic/return JIT path.
-                assert(shim.move != nullptr);
-                assert(shim.load_constant != nullptr);
-                assert(shim.set_boolean != nullptr);
-                assert(shim.set_nil_range != nullptr);
-
-                assert(shim.get_num != nullptr);
-                assert(shim.set_num != nullptr);
-
-                assert(shim.get_number_kind != nullptr);
-                assert(shim.get_integer != nullptr);
-                assert(shim.get_float != nullptr);
-                assert(shim.set_integer != nullptr);
-                assert(shim.set_float != nullptr);
-
-                assert(shim.compare != nullptr);
-                assert(shim.is_truthy != nullptr);
-
-                assert(shim.get_upvalue != nullptr);
-                assert(shim.set_upvalue != nullptr);
-                assert(shim.close_upvalues != nullptr);
-
-                assert(shim.get_global != nullptr);
-                assert(shim.set_global != nullptr);
-                assert(shim.get_table != nullptr);
-                assert(shim.set_table != nullptr);
-                assert(shim.new_table != nullptr);
-                assert(shim.self != nullptr);
-                assert(shim.concat != nullptr);
-
-                assert(shim.call != nullptr);
-                assert(shim.tail_call != nullptr);
-                assert(shim.ret != nullptr);
-
-                assert(shim.for_loop != nullptr);
-                assert(shim.tfor_loop != nullptr);
-                assert(shim.tfor_prep != nullptr);
-
-                assert(shim.set_list != nullptr);
-                assert(shim.create_closure != nullptr);
-
-                assert(shim.save_pc != nullptr);
 
                 StkId first_result = static_cast<StkId>(compiled(static_cast<void*>(L),
                                                                  static_cast<const void*>(&shim),

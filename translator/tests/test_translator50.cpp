@@ -71,6 +71,9 @@ struct TestFrame
     std::array<TestValue, 16> upvalues{};
     std::array<TestValue, 16> constants{};
 
+    int save_pc_count = 0;
+    int last_saved_pc = -1;
+
     int close_count      = 0;
     int last_closed_from = -1;
 
@@ -435,7 +438,13 @@ void test_create_closure(void*, void* frame, int dst, int prototype_index, int p
     test_frame.last_create_closure_pc        = pc;
     get_register(test_frame, dst)            = make_number(600.0);
 }
+void test_save_pc(void*, void* frame, int next_pc)
+{
+    TestFrame& test_frame = get_frame(frame);
 
+    ++test_frame.save_pc_count;
+    test_frame.last_saved_pc = next_pc;
+}
 RuntimeShim make_test_shim()
 {
     RuntimeShim shim{};
@@ -465,6 +474,7 @@ RuntimeShim make_test_shim()
     shim.concat         = &test_concat;
     shim.compare        = &test_compare;
     shim.create_closure = &test_create_closure;
+    shim.save_pc        = &test_save_pc;
     return shim;
 }
 
