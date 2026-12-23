@@ -1455,7 +1455,7 @@ frameentry:
     // JIT DISPATCH
     // ========================================================
 
-    if (entering_new_function && L->hookmask == 0) {
+    if (entering_new_function && L->hookmask == 0 && pc == cl->p->code) {
         polylua::Lua50Host* host = polylua::Lua50Host::from_state(L);
 
         if (host != nullptr) {
