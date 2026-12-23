@@ -41,36 +41,25 @@ asmjit::Error emit_register_address(asmjit::x86::Compiler& cc, const asmjit::x86
 bool needs_pc_update(lua50::OpCode op) noexcept
 {
     switch (op) {
-    case lua50::OP_GETUPVAL:
-    case lua50::OP_SETUPVAL:
+    // Native instructions that cannot invoke Lua runtime code.
+    case lua50::OP_MOVE:
+    case lua50::OP_LOADK:
+    case lua50::OP_LOADBOOL:
+    case lua50::OP_LOADNIL:
     case lua50::OP_ADD:
     case lua50::OP_SUB:
     case lua50::OP_MUL:
     case lua50::OP_DIV:
     case lua50::OP_POW:
     case lua50::OP_UNM:
+    case lua50::OP_NOT:
+    case lua50::OP_JMP:
     case lua50::OP_FORLOOP:
-    case lua50::OP_TFORPREP:
-    case lua50::OP_TFORLOOP:
-    case lua50::OP_GETGLOBAL:
-    case lua50::OP_SETGLOBAL:
-    case lua50::OP_GETTABLE:
-    case lua50::OP_SETTABLE:
-    case lua50::OP_NEWTABLE:
-    case lua50::OP_SELF:
-    case lua50::OP_CONCAT:
-    case lua50::OP_EQ:
-    case lua50::OP_LT:
-    case lua50::OP_LE:
-    case lua50::OP_SETLIST:
-    case lua50::OP_SETLISTO:
-    case lua50::OP_CLOSURE:
-        return true;
+        return false;
 
     default:
-        return false;
+        return true;
     }
-
 }
 } // namespace
 Lua50X64Translator::Lua50X64Translator(asmjit::JitRuntime& runtime)
@@ -128,7 +117,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
     for (size_t i = 0; i <= chunk.code.size(); ++i)
         labels.push_back(cc.new_label());
 
-    for (size_t pc = 0; pc < chunk.code.size(); ++pc) {
+   for (size_t pc = 0; pc < chunk.code.size(); ++pc) {
         err = cc.bind(labels[pc]);
 
         if (err != kErrorOk) {
@@ -137,13 +126,13 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
             return nullptr;
         }
-        InvokeNode* save_pc_invoke = nullptr;
 
-      
-        lua50::Instruction inst = chunk.code[pc];
+        const lua50::Instruction inst = chunk.code[pc];
+        const lua50::OpCode      op   = lua50::get_opcode(inst);
 
-        lua50::OpCode op = lua50::get_opcode(inst);
-
+        // Native FORLOOP doesn't need a PC update.
+        // Its fallback will update the PC immediately before
+        // entering the Lua runtime callback.
         if (needs_pc_update(op)) {
             InvokeNode* invoke = nullptr;
 
@@ -151,14 +140,18 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                                     FuncSignature::build<void, void*, void*, int>(), invoke,
                                     Imm(static_cast<int>(pc + 1)));
 
-            if (err != Error::kOk)
+            if (err != kErrorOk) {
+                if (out_error)
+                    *out_error = stringify_error(err);
+
                 return nullptr;
+            }
         }
 
-        int a  = lua50::get_arg_a(inst);
-        int b  = lua50::get_arg_b(inst);
-        int c  = lua50::get_arg_c(inst);
-        int bx = lua50::get_arg_bx(inst);
+        const int a  = lua50::get_arg_a(inst);
+        const int b  = lua50::get_arg_b(inst);
+        const int c  = lua50::get_arg_c(inst);
+        const int bx = lua50::get_arg_bx(inst);
 
         err = kErrorOk;
 
@@ -326,15 +319,272 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
             break;
         }
+
         case lua50::OP_FORLOOP: {
             const int sbx    = bx - MAXARG_sBx;
             const int target = static_cast<int>(pc) + 1 + sbx;
 
-            if (target < 0 || target > static_cast<int>(chunk.code.size())) {
+            // R(A), R(A + 1), R(A + 2) must exist.
+            if (a + 2 >= chunk.max_stack || target < 0 ||
+                target > static_cast<int>(chunk.code.size())) {
                 err = Error::kInvalidArgument;
                 break;
             }
 
+            // Control-flow labels.
+            Label fallback      = cc.new_label();
+            Label positive_step = cc.new_label();
+            Label continue_loop = cc.new_label();
+            Label done          = cc.new_label();
+
+            // Synthetic translator tests pass nullptr as the Lua state.
+            err = cc.test(L, L);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jz(fallback);
+
+            if (err != kErrorOk)
+                break;
+
+            // Load the current Lua register base.
+            x86::Gp register_base = cc.new_gp_ptr();
+
+            err = cc.mov(register_base,
+                         x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, base))));
+
+            if (err != kErrorOk)
+                break;
+
+            // Calculate addresses of R(A), R(A + 1), R(A + 2).
+            x86::Gp index_address = cc.new_gp_ptr();
+            x86::Gp limit_address = cc.new_gp_ptr();
+            x86::Gp step_address  = cc.new_gp_ptr();
+
+            const int register_offset = a * static_cast<int>(sizeof(lua50::TObject));
+
+            err = cc.lea(index_address, x86::ptr(register_base, register_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.lea(limit_address,
+                         x86::ptr(register_base,
+                                  register_offset + static_cast<int>(sizeof(lua50::TObject))));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.lea(step_address,
+                         x86::ptr(register_base,
+                                  register_offset + 2 * static_cast<int>(sizeof(lua50::TObject))));
+
+            if (err != kErrorOk)
+                break;
+
+            // --------------------------------------------------------
+            // Verify that all operands are already numbers.
+            // --------------------------------------------------------
+
+            x86::Gp type = cc.new_gp32();
+
+            const int type_offset = static_cast<int>(offsetof(lua50::TObject, tt));
+
+            err = cc.mov(type, x86::dword_ptr(index_address, type_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.cmp(type, Imm(LUA_TNUMBER));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jne(fallback);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.mov(type, x86::dword_ptr(limit_address, type_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.cmp(type, Imm(LUA_TNUMBER));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jne(fallback);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.mov(type, x86::dword_ptr(step_address, type_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.cmp(type, Imm(LUA_TNUMBER));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jne(fallback);
+
+            if (err != kErrorOk)
+                break;
+
+            // --------------------------------------------------------
+            // Native numeric FORLOOP.
+            // --------------------------------------------------------
+
+            x86::Vec index = cc.new_xmm_sd();
+            x86::Vec limit = cc.new_xmm_sd();
+            x86::Vec step  = cc.new_xmm_sd();
+            x86::Vec zero  = cc.new_xmm_sd();
+
+            const int number_offset = static_cast<int>(offsetof(lua50::TObject, value));
+
+            // Load R(A), R(A + 1), R(A + 2).
+            err = cc.movsd(index, x86::qword_ptr(index_address, number_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.movsd(limit, x86::qword_ptr(limit_address, number_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.movsd(step, x86::qword_ptr(step_address, number_offset));
+
+            if (err != kErrorOk)
+                break;
+
+            // index = index + step
+            err = cc.addsd(index, step);
+
+            if (err != kErrorOk)
+                break;
+
+            // zero = 0.0
+            err = cc.xorpd(zero, zero);
+
+            if (err != kErrorOk)
+                break;
+
+            // if (step > 0)
+            err = cc.ucomisd(step, zero);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.ja(positive_step);
+
+            if (err != kErrorOk)
+                break;
+
+            // --------------------------------------------------------
+            // Non-positive step:
+            //
+            // if (index >= limit)
+            //     continue_loop
+            // --------------------------------------------------------
+
+            err = cc.ucomisd(index, limit);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jae(continue_loop);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jmp(done);
+
+            if (err != kErrorOk)
+                break;
+
+            // --------------------------------------------------------
+            // Positive step:
+            //
+            // if (index <= limit)
+            //     continue_loop
+            //
+            // JP handles unordered comparisons (NaN).
+            // --------------------------------------------------------
+
+            err = cc.bind(positive_step);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.ucomisd(index, limit);
+
+            if (err != kErrorOk)
+                break;
+
+            // NaN must never satisfy the comparison.
+            err = cc.jp(done);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jbe(continue_loop);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jmp(done);
+
+            if (err != kErrorOk)
+                break;
+
+            // --------------------------------------------------------
+            // Update index and jump back to the loop body.
+            // --------------------------------------------------------
+
+            err = cc.bind(continue_loop);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.movsd(x86::qword_ptr(index_address, number_offset), index);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jmp(labels[static_cast<size_t>(target)]);
+
+            if (err != kErrorOk)
+                break;
+
+            // --------------------------------------------------------
+            // Lua fallback.
+            //
+            // Handles numeric strings and invalid operands using
+            // the existing Lua runtime implementation.
+            // --------------------------------------------------------
+
+           err = cc.bind(fallback);
+
+            if (err != kErrorOk)
+                break;
+
+            // Only update PC when entering the runtime fallback.
+            InvokeNode* save_pc_invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                                    FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                                    Imm(static_cast<int>(pc + 1)));
+
+            if (err != kErrorOk)
+                break;
+
+            // Existing Lua FORLOOP fallback.
             InvokeNode* invoke    = nullptr;
             x86::Gp     condition = cc.new_gp32();
 
@@ -348,8 +598,15 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
             err = cc.test(condition, condition);
 
-            if (err == kErrorOk)
-                err = cc.jnz(labels[static_cast<size_t>(target)]);
+            if (err != kErrorOk)
+                break;
+
+            err = cc.jnz(labels[static_cast<size_t>(target)]);
+
+            if (err != kErrorOk)
+                break;
+
+            err = cc.bind(done);
 
             break;
         }
