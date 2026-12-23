@@ -146,6 +146,8 @@ project "PolyLuaHost50_Tests"
     }
     files {
         "adapters/lua50/tests/**.cpp",
+        "adapters/lua50/tests/**.hpp",
+        
         "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
     links {
@@ -153,5 +155,64 @@ project "PolyLuaHost50_Tests"
         "PolyLuaHost50",
         "AsmJit",
         "Catch2" }
+
+group ""
+
+group "Benchmarks"
+
+project "PolyLuaTranslator_Benchmarks"
+    kind "ConsoleApp"
+    defines {
+        "ASMJIT_STATIC",
+        "BENCHMARK_STATIC_DEFINE"
+    }
+
+    includedirs {
+        ".",
+        "third_party",
+        "third_party/asmjit",
+        "third_party/benchmark/include"
+    }
+
+    files {
+        "translator/benchmarks/**.cpp",
+        "translator/benchmarks/**.hpp",
+        "benchmarks/benchmark_main.cpp"
+    }
+
+    links {
+        "PolyLuaTranslator",
+        "PolyLuaHost50",
+        "AsmJit",
+        "benchmark"
+    }
+
+
+project "PolyLuaHost50_Benchmarks"
+    kind "ConsoleApp"
+    defines {
+        "ASMJIT_STATIC",
+        "BENCHMARK_STATIC_DEFINE"
+    }
+
+    includedirs {
+        ".",
+        "third_party",
+        "third_party/asmjit",
+        "third_party/benchmark/include"
+    }
+
+    files {
+        "adapters/lua50/benchmarks/**.cpp",
+        "adapters/lua50/benchmarks/**.hpp",
+        "benchmarks/benchmark_main.cpp"
+    }
+
+    links {
+        "PolyLuaTranslator",
+        "PolyLuaHost50",
+        "AsmJit",
+        "benchmark"
+    }
 
 group ""

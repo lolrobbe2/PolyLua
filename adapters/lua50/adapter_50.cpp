@@ -1187,20 +1187,27 @@ CompiledLuaFn Lua50Host::on_function_entry(lua50::lua_State* L, lua50::Proto* pr
 
     entry.function = p_translator->compile_jit(chunk, &error);
 
-    if (entry.function != nullptr) {
-        ++m_successful_jit_compilations;
-    } else {
-        return nullptr;   
+    if (entry.function == nullptr) {
+        m_last_jit_error = error.empty() ? "JIT compilation returned nullptr." : error;
+
+        return nullptr;
     }
+
+    ++m_jit_compilation_count;
+    m_last_jit_error.clear();
 
     return entry.function;
 }
 
-std::size_t Lua50Host::successful_jit_compilations() const noexcept
+std::size_t Lua50Host::jit_compilation_count() const noexcept
 {
-    return m_successful_jit_compilations;
+    return m_jit_compilation_count;
 }
 
+const std::string& Lua50Host::last_jit_error() const noexcept
+{
+    return m_last_jit_error;
+}
 } // namespace polylua
 
 // ============================================================

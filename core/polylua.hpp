@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <cstddef>
 #include <string_view>
 #include <variant>
 #include <vector>

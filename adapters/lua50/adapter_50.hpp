@@ -1,3 +1,4 @@
+#pragma once
 #include <core/polylua.hpp>
 #include <core/lua50.hpp>
 #include <asmjit/core.h>
@@ -22,15 +23,17 @@ public:
     }
 
     CompiledLuaFn on_function_entry(lua50::lua_State* L, lua50::Proto* proto);
-    std::size_t   successful_jit_compilations() const noexcept;
+    const std::string& last_jit_error() const noexcept;
+    std::size_t   jit_compilation_count() const noexcept;
 
-private:
+    private:
     lua50::lua_State*                                      L_ = nullptr;
     asmjit::JitRuntime                                     m_runtime;
     std::unique_ptr<IBytecodeTranslator>                   p_translator;
     std::unordered_map<const lua50::Proto*, JitEntry>      m_registry;
     RuntimeShim                                            m_shim{};
     uint32_t                                               m_jit_threshold;
-    std::size_t                                            m_successful_jit_compilations = 0;
+    std::size_t                                            m_jit_compilation_count = 0;
+    std::string                                            m_last_jit_error;
 };
 }
