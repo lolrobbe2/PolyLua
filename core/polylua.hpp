@@ -122,7 +122,7 @@ struct RuntimeShim
     void (*concat)(void*, void*, int dst, int first_reg, int last_reg) = nullptr;
 
     // Function calls
-    void (*call)(void*, void*, int base, int b, int c, int next_pc) = nullptr;
+    int (*call)(void* L, void* frame, int base, int b, int c, int next_pc) = nullptr;
 
     void* (*tail_call)(void*, void*, int base, int b, int c, int next_pc) = nullptr;
 

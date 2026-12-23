@@ -10,6 +10,10 @@
 #include <cstddef>
 #include <cstdlib>
 namespace {
+int benchmark_noop(polylua::lua50::lua_State*)
+{
+    return 0;
+}
 
 class Lua50BenchmarkHost
 {
@@ -24,6 +28,8 @@ public:
 
         if (L_ == nullptr)
             return;
+        polylua::lua50::lua_pushcclosure(L_, &benchmark_noop, 0);
+        lua_setglobal(L_, "__polylua_bench_noop");
 
         base_top_ = polylua::lua50::lua_gettop(L_);
 
@@ -150,6 +156,32 @@ constexpr std::string_view TableSource = R"lua(
     end
 
     benchmark_result = sum
+)lua";
+
+static constexpr std::string_view CallCFunctionSource = R"lua(
+local fn = __polylua_bench_noop
+
+for i = 1, 1000 do
+    fn(i)
+end
+
+return
+)lua";
+
+static constexpr std::string_view CallLuaFunctionSource = R"lua(
+local function noop()
+    return
+end
+
+for i = 1, 1000 do
+    noop()
+end
+
+return
+)lua";
+
+static constexpr std::string_view ReturnOnlySource = R"lua(
+return
 )lua";
 
 } // namespace
@@ -363,4 +395,76 @@ TEST_CASE("Lua 5.0 host JIT compilation amortization", "[benchmark][host50][cold
         if (!execute_cold_batch(JitThreshold, TableSource, LargeBatch, true))
             std::abort();
     };
+}
+
+TEST_CASE("Lua 5.0 CALL and RETURN benchmarks", "[benchmark][host50]")
+{
+    SECTION("OP_CALL - C function")
+    {
+        Lua50BenchmarkHost interpreter(InterpreterThreshold, CallCFunctionSource);
+        Lua50BenchmarkHost jit(JitThreshold, CallCFunctionSource);
+
+        REQUIRE(interpreter.valid());
+        REQUIRE(jit.valid());
+
+        REQUIRE(interpreter.execute());
+        REQUIRE(jit.execute());
+        REQUIRE(jit.jit_compilation_count() >= 1);
+
+        BENCHMARK("OP_CALL C function - Interpreter")
+        {
+            interpreter.execute();
+        };
+
+        BENCHMARK("OP_CALL C function - JIT")
+        {
+            jit.execute();
+        };
+    }
+
+    SECTION("OP_CALL + OP_RETURN - Lua function")
+    {
+        Lua50BenchmarkHost interpreter(InterpreterThreshold, CallLuaFunctionSource);
+        Lua50BenchmarkHost jit(JitThreshold, CallLuaFunctionSource);
+
+        REQUIRE(interpreter.valid());
+        REQUIRE(jit.valid());
+
+        REQUIRE(interpreter.execute());
+        REQUIRE(jit.execute());
+        REQUIRE(jit.jit_compilation_count() >= 2);
+
+        BENCHMARK("Lua function calls - Interpreter")
+        {
+            interpreter.execute();
+        };
+
+        BENCHMARK("Lua function calls - JIT")
+        {
+            jit.execute();
+        };
+    }
+
+    SECTION("OP_RETURN - top-level return")
+    {
+        Lua50BenchmarkHost interpreter(InterpreterThreshold, ReturnOnlySource);
+        Lua50BenchmarkHost jit(JitThreshold, ReturnOnlySource);
+
+        REQUIRE(interpreter.valid());
+        REQUIRE(jit.valid());
+
+        REQUIRE(interpreter.execute());
+        REQUIRE(jit.execute());
+        REQUIRE(jit.jit_compilation_count() >= 1);
+
+        BENCHMARK("OP_RETURN - Interpreter")
+        {
+            interpreter.execute();
+        };
+
+        BENCHMARK("OP_RETURN - JIT")
+        {
+            jit.execute();
+        };
+    }
 }

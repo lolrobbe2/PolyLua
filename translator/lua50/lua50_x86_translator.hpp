@@ -88,5 +88,9 @@ private:
 
     asmjit::Error emit_unm(asmjit::x86::Compiler& cc, const asmjit::x86::Vec& dst,
                            const asmjit::x86::Vec& src);
+
+    asmjit::Error emit_call_instruction(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                        const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                        int base, int b, int c, int next_pc);
 };
 } // namespace polylua

@@ -23,6 +23,13 @@ public:
     }
 
     CompiledLuaFn on_function_entry(lua50::lua_State* L, lua50::Proto* proto);
+    CompiledLuaFn find_compiled_function(const lua50::Proto* proto) noexcept;
+    CompiledLuaFn find_cached_compiled_function(const lua50::Proto* proto) noexcept;
+
+    void cache_compiled_function(const lua50::Proto* proto, CompiledLuaFn function) noexcept;
+
+    void invalidate_compiled_function(const lua50::Proto* proto) noexcept;
+
     const std::string& last_jit_error() const noexcept;
     std::size_t   jit_compilation_count() const noexcept;
 
@@ -35,5 +42,17 @@ public:
     uint32_t                                               m_jit_threshold;
     std::size_t                                            m_jit_compilation_count = 0;
     std::string                                            m_last_jit_error;
+
+    static constexpr std::size_t CompiledFunctionCacheCapacity = 16;
+
+    struct CompiledFunctionCacheEntry
+    {
+        const lua50::Proto* proto       = nullptr;
+        CompiledLuaFn       function    = nullptr;
+        std::uint64_t       usage_count = 0;
+    };
+
+    std::array<CompiledFunctionCacheEntry, CompiledFunctionCacheCapacity>
+        m_compiled_function_cache{};
 };
 }

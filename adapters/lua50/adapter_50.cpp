@@ -638,6 +638,50 @@ void jit_create_closure(void* state, void*, int dst, int prototype_index, int pc
 
     luaC_checkGC(L);
 }
+static StkId jit_precall_c(lua_State* L, StkId function, bool& handled)
+{
+    handled = false;
+
+    // Only handle actual C closures.
+    if (!ttisfunction(function) || !clvalue(function)->l.isC)
+        return nullptr;
+
+    handled = true;
+
+    // This is the original C branch of luaD_precall().
+
+    ptrdiff_t funcr = savestack(L, function);
+
+    if (L->ci + 1 == L->end_ci)
+        luaD_growCI(L);
+    else
+        condhardstacktests(luaD_reallocCI(L, L->size_ci));
+
+    luaD_checkstack(L, LUA_MINSTACK);
+
+    CallInfo* ci = ++L->ci;
+
+    L->base = L->ci->base = restorestack(L, funcr) + 1;
+
+    ci->top   = L->top + LUA_MINSTACK;
+    ci->state = CI_C;
+
+    if (L->hookmask & LUA_MASKCALL)
+        luaD_callhook(L, LUA_HOOKCALL, -1);
+
+    lua_unlock(L);
+
+#ifdef LUA_COMPATUPVALUES
+    lua_pushupvalues(L);
+#endif
+
+    const int n = (*clvalue(L->base - 1)->c.f)(L);
+
+    lua_lock(L);
+
+    return L->top - n;
+}
+
 } // namespace lua50
 } // namespace polylua
 
@@ -681,24 +725,106 @@ void jit_save_pc(void* state, void*, int next_pc)
 // Normal function call
 // ------------------------------------------------------------
 
-void jit_call(void* state, void*, int base, int b, int c, int next_pc)
+enum class JitCallStatus : int
+{
+    Completed = 0,
+    Yielded   = 1
+};
+
+int jit_call(void* state, void* frame, int base, int b, int c, int next_pc)
 {
     lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+
+    // Keep the frame index because luaD_precall() can grow CallInfo
+    // and invalidate the original frame pointer.
+    lua50::CallInfo* caller_frame = static_cast<lua50::CallInfo*>(frame);
+    const ptrdiff_t  caller_index = caller_frame - L->base_ci;
 
     update_jit_pc(L, next_pc);
 
     lua50::StkId function = L->base + base;
 
-    // B == 0 means the previous instruction established L->top.
     if (b != 0)
         L->top = function + b;
 
-    // C == 0 means multiple results.
-    lua50::luaD_call(L, function, c - 1);
+    lua50::StkId first_result = lua50::luaD_precall(L, function);
 
-    // Restore the frame's expected top for fixed results.
-    if (c != 0)
-        L->top = L->ci->top;
+    // A C function yielded. Do not pop its CallInfo.
+    if (first_result != nullptr && first_result > L->top) {
+        lua_assert(L->ci->state == (CI_C | CI_YIELD));
+
+        (L->base_ci + caller_index)->state = CI_SAVEDPC;
+
+        return static_cast<int>(JitCallStatus::Yielded);
+    }
+
+    const bool entered_lua_function = (first_result == nullptr);
+
+    if (entered_lua_function) {
+        if (++L->nCcalls >= LUA_MAXCCALLS) {
+            if (L->nCcalls == LUA_MAXCCALLS)
+                lua50::luaG_runerror(L, "C stack overflow");
+            else if (L->nCcalls >= (LUA_MAXCCALLS + (LUA_MAXCCALLS >> 3)))
+                lua50::luaD_throw(L, LUA_ERRERR);
+        }
+
+        polylua::Lua50Host*    host     = nullptr;
+        polylua::CompiledLuaFn compiled = nullptr;
+
+        if (L->hookmask == 0) {
+            host = polylua::Lua50Host::from_state(L);
+
+            if (host != nullptr) {
+                lua50::LClosure* closure = &clvalue(L->base - 1)->l;
+                compiled                 = host->find_compiled_function(closure->p);
+            }
+        }
+
+        if (compiled != nullptr) {
+            const lua50::Instruction* pc = L->ci->u.l.savedpc;
+
+            L->ci->u.l.pc = &pc;
+            L->ci->state  = CI_HASFRAME;
+
+            const RuntimeShim& shim = host->runtime_shim();
+
+            first_result = static_cast<lua50::StkId>(compiled(L, &shim, L->ci));
+        } else {
+            first_result = lua50::luaV_execute(L);
+        }
+
+        // A nested compiled/interpreted function yielded.
+        if (first_result == nullptr) {
+            if (L->ci->state == (CI_C | CI_YIELD)) {
+                (L->base_ci + caller_index)->state = CI_SAVEDPC;
+
+                --L->nCcalls;
+
+                return static_cast<int>(JitCallStatus::Yielded);
+            }
+
+            lua50::luaG_runerror(L, "JIT function returned a null result pointer");
+
+            return static_cast<int>(JitCallStatus::Completed);
+        }
+    }
+
+    // Normal call completion.
+    if (c == 1 && (L->hookmask & LUA_MASKRET) == 0) {
+        --L->ci;
+        L->base = L->ci->base;
+        L->top  = L->ci->top;
+    } else {
+        lua50::luaD_poscall(L, c - 1, first_result);
+
+        if (c != 0)
+            L->top = L->ci->top;
+    }
+
+    if (entered_lua_function)
+        --L->nCcalls;
+
+    return static_cast<int>(JitCallStatus::Completed);
 }
 
 // ------------------------------------------------------------
@@ -711,6 +837,8 @@ void* jit_return(void* state, void*, int first_reg, int nresults, int next_pc)
 
     lua50::StkId first_result = L->base + first_reg;
 
+    update_jit_pc(L, next_pc);
+
     // nresults == -1 means variable number of results.
     if (nresults >= 0)
         L->top = first_result + nresults;
@@ -718,9 +846,6 @@ void* jit_return(void* state, void*, int first_reg, int nresults, int next_pc)
     if (L->openupval != nullptr)
         lua50::luaF_close(L, L->base);
 
-    update_jit_pc(L, next_pc);
-
-    // The VM or luaD_call completes the caller side.
     L->ci->state = CI_SAVEDPC;
 
     return first_result;
@@ -781,6 +906,38 @@ HostRegistry& host_registry()
     return registry;
 }
 
+std::atomic<std::uint64_t>& host_registry_generation() noexcept
+{
+    static std::atomic<std::uint64_t> generation{1};
+    return generation;
+}
+
+struct HostRegistryCache
+{
+    lua50::lua_State* main_state = nullptr;
+    Lua50Host*        host       = nullptr;
+    std::uint64_t     generation = 0;
+};
+
+thread_local HostRegistryCache host_registry_cache;
+
+void register_host(lua50::lua_State* main_state, Lua50Host* host)
+{
+    const bool inserted = host_registry().emplace(main_state, host).second;
+
+    if (inserted)
+        host_registry_generation().fetch_add(1, std::memory_order_release);
+}
+
+void unregister_host(lua50::lua_State* main_state, Lua50Host* host)
+{
+    const auto it = host_registry().find(main_state);
+
+    if (it != host_registry().end() && it->second == host) {
+        host_registry().erase(it);
+        host_registry_generation().fetch_add(1, std::memory_order_release);
+    }
+}
 lua50::lua_State* get_main_state(lua50::lua_State* state) noexcept
 {
     if (state == nullptr || state->l_G == nullptr)
@@ -887,19 +1044,17 @@ Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
 
     p_translator = create_translator(LuaVersion::Lua50, m_runtime, arch);
 
-    if (L_ != nullptr)
-        host_registry().emplace(L_, this);
+    if (L_)
+        register_host(L_, this);
 }
 
 Lua50Host::~Lua50Host()
 {
-    if (L_ != nullptr) {
+    if (L_) {
         // Keep the registry entry during lua_close().
         // Lua GC may call luaF_freeproto_jit during shutdown.
         lua50::lua_close(L_);
-
-        host_registry().erase(L_);
-
+        unregister_host(L_, this);
         L_ = nullptr;
     }
 
@@ -926,14 +1081,24 @@ Lua50Host* Lua50Host::from_state(lua50::lua_State* state) noexcept
     if (main_state == nullptr)
         return nullptr;
 
-    HostRegistry& registry = host_registry();
+    const std::uint64_t generation = host_registry_generation().load(std::memory_order_acquire);
 
-    const auto it = registry.find(main_state);
+    // Fast path: reuse the last lookup.
+    if (host_registry_cache.main_state == main_state &&
+        host_registry_cache.generation == generation) {
+        return host_registry_cache.host;
+    }
 
-    if (it == registry.end())
-        return nullptr;
+    // Slow path: perform the registry lookup.
+    const auto it = host_registry().find(main_state);
 
-    return it->second;
+    Lua50Host* host = (it != host_registry().end()) ? it->second : nullptr;
+
+    host_registry_cache.main_state = main_state;
+    host_registry_cache.host       = host;
+    host_registry_cache.generation = generation;
+
+    return host;
 }
 
 LuaVersion Lua50Host::version() const noexcept
@@ -1072,6 +1237,8 @@ BytecodeChunk Lua50Host::get_bytecode(const lua50::Proto* proto, std::string* ou
 
 void Lua50Host::on_proto_destroy(const lua50::Proto* proto)
 {
+    invalidate_compiled_function(proto);
+
     const auto it = m_registry.find(proto);
 
     if (it == m_registry.end())
@@ -1094,11 +1261,15 @@ CompiledLuaFn Lua50Host::on_function_entry(lua50::lua_State* L, lua50::Proto* pr
         return nullptr;
     }
 
+    if (CompiledLuaFn cached = find_cached_compiled_function(proto))
+        return cached;
+
     JitEntry& entry = m_registry[proto];
 
-    // Already compiled.
-    if (entry.function != nullptr)
+    if (entry.function != nullptr) {
+        cache_compiled_function(proto, entry.function);
         return entry.function;
+    }
 
     // Already attempted and failed.
     if (entry.compilation_attempted)
@@ -1122,7 +1293,7 @@ CompiledLuaFn Lua50Host::on_function_entry(lua50::lua_State* L, lua50::Proto* pr
     if (chunk.code.empty())
         return nullptr;
 
-    entry.function = p_translator->compile_jit(chunk, &error);
+   entry.function = p_translator->compile_jit(chunk, &error);
 
     if (entry.function == nullptr) {
         m_last_jit_error = error.empty() ? "JIT compilation returned nullptr." : error;
@@ -1133,7 +1304,95 @@ CompiledLuaFn Lua50Host::on_function_entry(lua50::lua_State* L, lua50::Proto* pr
     ++m_jit_compilation_count;
     m_last_jit_error.clear();
 
+    cache_compiled_function(proto, entry.function);
+
     return entry.function;
+}
+
+CompiledLuaFn Lua50Host::find_compiled_function(const lua50::Proto* proto) noexcept
+{
+    if (proto == nullptr)
+        return nullptr;
+
+    // Fast path: frequently used compiled prototypes.
+    if (CompiledLuaFn cached = find_cached_compiled_function(proto))
+        return cached;
+
+    // Slow path: registry lookup.
+    const auto it = m_registry.find(proto);
+
+    if (it == m_registry.end())
+        return nullptr;
+
+    CompiledLuaFn function = it->second.function;
+
+    if (function != nullptr)
+        cache_compiled_function(proto, function);
+
+    return function;
+}
+
+CompiledLuaFn Lua50Host::find_cached_compiled_function(const lua50::Proto* proto) noexcept
+{
+    if (proto == nullptr)
+        return nullptr;
+
+    for (CompiledFunctionCacheEntry& entry : m_compiled_function_cache) {
+        if (entry.proto != proto)
+            continue;
+
+        if (entry.usage_count != UINT64_MAX)
+            ++entry.usage_count;
+
+        return entry.function;
+    }
+
+    return nullptr;
+}
+
+void Lua50Host::cache_compiled_function(const lua50::Proto* proto, CompiledLuaFn function) noexcept
+{
+    if (proto == nullptr || function == nullptr)
+        return;
+
+    CompiledFunctionCacheEntry* victim = nullptr;
+
+    for (CompiledFunctionCacheEntry& entry : m_compiled_function_cache) {
+        if (entry.proto == proto) {
+            entry.function = function;
+
+            if (entry.usage_count != UINT64_MAX)
+                ++entry.usage_count;
+
+            return;
+        }
+
+        // Prefer an unused entry.
+        if (entry.proto == nullptr) {
+            victim = &entry;
+            break;
+        }
+
+        if (victim == nullptr || entry.usage_count < victim->usage_count) {
+            victim = &entry;
+        }
+    }
+
+    if (victim != nullptr) {
+        victim->proto       = proto;
+        victim->function    = function;
+        victim->usage_count = 1;
+    }
+}
+
+void Lua50Host::invalidate_compiled_function(const lua50::Proto* proto) noexcept
+{
+    for (CompiledFunctionCacheEntry& entry : m_compiled_function_cache) {
+        if (entry.proto == proto) {
+            entry = {};
+            return;
+        }
+    }
 }
 
 std::size_t Lua50Host::jit_compilation_count() const noexcept
@@ -1210,8 +1469,10 @@ frameentry:
                                                                  static_cast<void*>(L->ci)));
 
                 if (first_result == nullptr) {
-                    luaG_runerror(L, "JIT function returned a null result pointer");
+                    if (L->ci->state == (CI_C | CI_YIELD))
+                        return nullptr;
 
+                    luaG_runerror(L, "JIT function returned a null result pointer");
                     return nullptr;
                 }
 
