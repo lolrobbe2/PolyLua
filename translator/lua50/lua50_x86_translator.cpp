@@ -1200,12 +1200,169 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 const bool needs_lua_state = lhs.kind == RuntimeOperandKind::Register ||
                                              rhs.kind == RuntimeOperandKind::Register;
 
+
                 if (needs_lua_state) {
                     err = cc.test(L, L);
                     if (err != Error::kOk)
                         break;
 
                     err = cc.jz(fallback);
+                    if (err != Error::kOk)
+                        break;
+                }
+
+                // --------------------------------------------------------
+                // Native string equality for register/register OP_EQ.
+                //
+                // Lua 5.0 interns strings, so comparing TString pointers
+                // produces the same result as Lua's luaV_equalval().
+                // --------------------------------------------------------
+
+                if (op == lua50::OP_EQ && lhs.kind == RuntimeOperandKind::Register &&
+                    rhs.kind == RuntimeOperandKind::Register) {
+                    Label numeric_path     = cc.new_label();
+                    Label string_equal     = cc.new_label();
+                    Label string_not_equal = cc.new_label();
+
+                    x86::Gp lhs_address = cc.new_gp_ptr();
+                    x86::Gp rhs_address = cc.new_gp_ptr();
+
+                    // Get addresses of both TValue registers.
+                    err = emit_register_address(cc, L, static_cast<int>(lhs.index), lhs_address);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = emit_register_address(cc, L, static_cast<int>(rhs.index), rhs_address);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // Check the left operand type.
+                    x86::Gp lhs_type = cc.new_gp32();
+
+                    err =
+                        cc.mov(lhs_type,
+                               x86::dword_ptr(lhs_address,
+                                              static_cast<int32_t>(offsetof(lua50::TObject, tt))));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // Only enter the string path when the left operand is a string.
+                    // Other types continue through the existing numeric path.
+                    err = cc.cmp(lhs_type, Imm(LUA_TSTRING));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.jne(numeric_path);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // Check the right operand type.
+                    x86::Gp rhs_type = cc.new_gp32();
+
+                    err =
+                        cc.mov(rhs_type,
+                               x86::dword_ptr(rhs_address,
+                                              static_cast<int32_t>(offsetof(lua50::TObject, tt))));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.cmp(rhs_type, Imm(LUA_TSTRING));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // Different types cannot compare equal.
+                    err = cc.jne(string_not_equal);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // ----------------------------------------------------
+                    // Compare the actual TString pointers.
+                    //
+                    // TObject::value.gc contains the TString pointer.
+                    // ----------------------------------------------------
+
+                    x86::Gp lhs_string = cc.new_gp_ptr();
+                    x86::Gp rhs_string = cc.new_gp_ptr();
+
+                    err = cc.mov(lhs_string,
+                                 x86::qword_ptr(lhs_address, static_cast<int32_t>(
+                                                                 offsetof(lua50::TObject, value))));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.mov(rhs_string,
+                                 x86::qword_ptr(rhs_address, static_cast<int32_t>(
+                                                                 offsetof(lua50::TObject, value))));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.cmp(lhs_string, rhs_string);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.je(string_equal);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.jmp(string_not_equal);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // ----------------------------------------------------
+                    // Equal strings.
+                    // ----------------------------------------------------
+
+                    err = cc.bind(string_equal);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.mov(comparison, Imm(1));
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.jmp(have_comparison);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // ----------------------------------------------------
+                    // Different strings or different operand types.
+                    // ----------------------------------------------------
+
+                    err = cc.bind(string_not_equal);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.xor_(comparison, comparison);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.jmp(have_comparison);
+
+                    if (err != Error::kOk)
+                        break;
+
+                    // All non-string operands continue through the existing
+                    // native numeric comparison implementation.
+                    err = cc.bind(numeric_path);
+
                     if (err != Error::kOk)
                         break;
                 }
