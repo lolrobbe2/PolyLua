@@ -92,7 +92,7 @@ project "PolyLuaTranslator"
     }
     links { "AsmJit" }
 
-project "PolyLuaHost50"
+project "PolyLua"
     kind "StaticLib"
     defines { "ASMJIT_STATIC" }
     includedirs {
@@ -132,12 +132,12 @@ project "PolyLuaTranslator_Tests"
 
     links {
         "PolyLuaTranslator",
-        "PolyLuaHost50",
+        "PolyLua",
         "AsmJit",
         "Catch2"
     }
 
-project "PolyLuaHost50_Tests"
+project "PolyLua_Tests"
     kind "ConsoleApp"
     defines { "ASMJIT_STATIC" }
     includedirs {
@@ -155,7 +155,7 @@ project "PolyLuaHost50_Tests"
     }
     links {
         "PolyLuaTranslator",
-        "PolyLuaHost50",
+        "PolyLua",
         "AsmJit",
         "Catch2" }
 
@@ -183,13 +183,13 @@ project "PolyLuaTranslator_Benchmarks"
 
     links {
         "PolyLuaTranslator",
-        "PolyLuaHost50",
+        "PolyLua",
         "AsmJit",
         "Catch2"
     }
 
 
-project "PolyLuaHost50_Benchmarks"
+project "PolyLua_Benchmarks"
     kind "ConsoleApp"
     defines { "ASMJIT_STATIC" }
 
@@ -210,7 +210,7 @@ project "PolyLuaHost50_Benchmarks"
 
     links {
         "PolyLuaTranslator",
-        "PolyLuaHost50",
+        "PolyLua",
         "AsmJit",
         "Catch2"
     }

@@ -13,27 +13,17 @@ namespace polylua {
 class AsmJitX64TranslatorBase : public AsmJitTranslatorBase
 {
 protected:
-    explicit AsmJitX64TranslatorBase(asmjit::JitRuntime& runtime)
-        : AsmJitTranslatorBase(runtime)
-    {
-    }
+    explicit AsmJitX64TranslatorBase(asmjit::JitRuntime& runtime) : AsmJitTranslatorBase(runtime) {}
 
     template <typename... Args>
-    asmjit::Error emit_runtime_call(
-        asmjit::x86::Compiler& cc,
-        const asmjit::x86::Gp& L,
-        const asmjit::x86::Gp& shim,
-        const asmjit::x86::Gp& ci,
-        size_t callback_offset,
-        const asmjit::FuncSignature& signature,
-        asmjit::InvokeNode*& invoke,
-        Args&&... args) const
+    asmjit::Error emit_runtime_call(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                    const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                    size_t callback_offset, const asmjit::FuncSignature& signature,
+                                    asmjit::InvokeNode*& invoke, Args&&... args) const
     {
         using namespace asmjit;
 
-        if (callback_offset >
-            static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-        {
+        if (callback_offset > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             return Error::kInvalidArgument;
         }
 
@@ -51,42 +41,24 @@ protected:
     }
 
     template <typename... Args>
-    asmjit::Error emit_pc_runtime_call(
-        asmjit::x86::Compiler& cc,
-        const asmjit::x86::Gp& L,
-        const asmjit::x86::Gp& shim,
-        const asmjit::x86::Gp& ci,
-        int next_pc,
-        size_t callback_offset,
-        const asmjit::FuncSignature& signature,
-        asmjit::InvokeNode*& invoke,
-        Args&&... args) const
+    asmjit::Error emit_pc_runtime_call(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                       const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                       int next_pc, size_t callback_offset,
+                                       const asmjit::FuncSignature& signature,
+                                       asmjit::InvokeNode*&         invoke, Args&&... args) const
     {
         using namespace asmjit;
 
         InvokeNode* save_pc_invoke = nullptr;
-        Error error = emit_runtime_call(
-            cc,
-            L,
-            shim,
-            ci,
-            offsetof(RuntimeShim, save_pc),
-            FuncSignature::build<void, void*, void*, int>(),
-            save_pc_invoke,
-            Imm(next_pc));
+        Error       error = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                                              FuncSignature::build<void, void*, void*, int>(),
+                                              save_pc_invoke, Imm(next_pc));
 
         if (error != Error::kOk)
             return error;
 
-        return emit_runtime_call(
-            cc,
-            L,
-            shim,
-            ci,
-            callback_offset,
-            signature,
-            invoke,
-            std::forward<Args>(args)...);
+        return emit_runtime_call(cc, L, shim, ci, callback_offset, signature, invoke,
+                                 std::forward<Args>(args)...);
     }
 };
 
