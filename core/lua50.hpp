@@ -9,7 +9,10 @@ namespace polylua::lua50 {
 #include <lua-5.0/lvm.h>
 #include <lua-5.0/lua.h>
 #include <lua-5.0/ltm.h>
-
+#include <lua-5.0/lstring.h>
+#include <lua-5.0/ltable.h>
+#include <lua-5.0/lfunc.h>
+#include <lua-5.0/lgc.h>
 constexpr OpCode get_opcode(Instruction i)
 {
     return GET_OPCODE(i);
