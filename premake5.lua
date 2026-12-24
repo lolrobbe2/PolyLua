@@ -11,7 +11,7 @@ workspace "PolyLua"
     architecture "x86_64"
     language "C++"
     cppdialect "C++20"
-    startproject "PolyLuaTranslator_Tests"
+    startproject "PolyLuaRuntime"
 
     targetdir ("bin/%{cfg.buildcfg}")
     objdir ("bin-int/%{cfg.buildcfg}/%{prj.name}")
@@ -22,6 +22,12 @@ workspace "PolyLua"
 
     filter "configurations:Release"
         optimize "Speed"
+
+    -- Package Release executables without depending on the MSVC redistributable.
+    -- This is workspace-wide so all linked static libraries use the same CRT.
+    filter { "system:windows", "configurations:Release" }
+        staticruntime "On"
+    filter {}
 
     -- Silence Lua 5.0's legacy C89 `register` keyword warnings in C++20
     filter "toolset:gcc or clang"
@@ -99,7 +105,6 @@ project "PolyLua"
         ".",
         "third_party",
         "third_party/asmjit"
-
     }
     files {
         "core/*.hpp",
@@ -107,6 +112,97 @@ project "PolyLua"
         "adapters/lua50/*.hpp",
         "adapters/lua50/*.cpp"
     }
+
+-- ============================================================================
+-- Debugger Infrastructure
+-- ============================================================================
+group "Debugger"
+
+project "PolyLuaDebugger"
+    kind "StaticLib"
+    includedirs {
+        ".",
+        "debugger"
+    }
+    files {
+        "debugger/**.hpp",
+        "debugger/**.cpp"
+    }
+    removefiles {
+        "debugger/tests/**.cpp"
+    }
+    filter "system:windows"
+        links { "ws2_32" }
+    filter "system:linux or macosx"
+        links { "pthread" }
+    filter {}
+
+group ""
+
+-- ============================================================================
+-- Runtime Executable and Runtime Core
+-- ============================================================================
+group "Runtime"
+
+project "PolyLuaRuntimeCore"
+    kind "StaticLib"
+    defines { "ASMJIT_STATIC" }
+    includedirs {
+        ".",
+        "third_party",
+        "third_party/asmjit",
+        "debugger",
+        "runtime"
+    }
+    files {
+        "runtime/**.hpp",
+        "runtime/**.cpp"
+    }
+    removefiles {
+        "runtime/main.cpp",
+        "runtime/tests/**.cpp"
+    }
+    links {
+        "PolyLua",
+        "PolyLuaTranslator",
+        "PolyLuaDebugger",
+        "AsmJit"
+    }
+    filter "system:windows"
+        links { "ws2_32" }
+    filter "system:linux or macosx"
+        links { "pthread" }
+    filter {}
+
+project "PolyLuaRuntime"
+    kind "ConsoleApp"
+    targetname "polylua"
+    defines { "ASMJIT_STATIC" }
+    includedirs {
+        ".",
+        "third_party",
+        "third_party/asmjit",
+        "debugger",
+        "runtime"
+    }
+    files { "runtime/main.cpp" }
+    links {
+        "PolyLuaRuntimeCore",
+        "PolyLua",
+        "PolyLuaTranslator",
+        "PolyLuaDebugger",
+        "AsmJit"
+    }
+    filter "system:windows"
+        links { "ws2_32" }
+    filter "system:linux"
+        linkoptions { "-static-libgcc", "-static-libstdc++" }
+        links { "pthread" }
+    filter "system:macosx"
+        links { "pthread" }
+    filter {}
+
+group ""
 
 -- ============================================================================
 -- Per-Project Catch2 Test Suites
@@ -150,17 +246,71 @@ project "PolyLua_Tests"
     files {
         "adapters/lua50/tests/**.cpp",
         "adapters/lua50/tests/**.hpp",
-        
         "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
     links {
         "PolyLuaTranslator",
         "PolyLua",
         "AsmJit",
-        "Catch2" }
+        "Catch2"
+    }
+
+project "PolyLuaDebugger_Tests"
+    kind "ConsoleApp"
+    includedirs {
+        ".",
+        "debugger",
+        "third_party/catch2/src",
+        "third_party/catch2_config"
+    }
+    files {
+        "debugger/tests/**.cpp",
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
+    }
+    links {
+        "PolyLuaDebugger",
+        "Catch2"
+    }
+    filter "system:windows"
+        links { "ws2_32" }
+    filter "system:linux or macosx"
+        links { "pthread" }
+    filter {}
+
+project "PolyLuaRuntime_Tests"
+    kind "ConsoleApp"
+    includedirs {
+        ".",
+        "third_party",
+        "third_party/asmjit",
+        "debugger",
+        "runtime",
+        "third_party/catch2/src",
+        "third_party/catch2_config"
+    }
+    files {
+        "runtime/tests/**.cpp",
+        "third_party/catch2/src/catch2/internal/catch_main.cpp"
+    }
+    links {
+        "PolyLuaRuntimeCore",
+        "PolyLua",
+        "PolyLuaTranslator",
+        "PolyLuaDebugger",
+        "AsmJit",
+        "Catch2"
+    }
+    filter "system:windows"
+        links { "ws2_32" }
+    filter "system:linux or macosx"
+        links { "pthread" }
+    filter {}
 
 group ""
 
+-- ============================================================================
+-- Benchmarks
+-- ============================================================================
 group "Benchmarks"
 
 project "PolyLuaTranslator_Benchmarks"
@@ -188,7 +338,6 @@ project "PolyLuaTranslator_Benchmarks"
         "Catch2"
     }
 
-
 project "PolyLua_Benchmarks"
     kind "ConsoleApp"
     defines { "ASMJIT_STATIC" }
@@ -204,7 +353,6 @@ project "PolyLua_Benchmarks"
     files {
         "adapters/lua50/benchmarks/**.cpp",
         "adapters/lua50/benchmarks/**.hpp",
-
         "third_party/catch2/src/catch2/internal/catch_main.cpp"
     }
 
