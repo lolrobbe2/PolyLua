@@ -18,6 +18,40 @@ static_assert(std::is_standard_layout_v<lua50::TObject>);
 static_assert(std::is_standard_layout_v<lua50::lua_State>);
 static_assert(sizeof(lua50::lua_Number) == sizeof(double));
 
+void emit_require_cached_no_newindex(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& table,
+                                     const asmjit::Label& fallback)
+{
+    using namespace asmjit;
+    using namespace asmjit::x86;
+
+    Gp metatable = cc.new_gp_ptr();
+    Gp flags     = cc.new_gp32();
+
+    const uint32_t newindex_absent_mask = 1u << static_cast<uint32_t>(lua50::TM_NEWINDEX);
+
+    // Load table->metatable.
+    cc.mov(metatable, qword_ptr(table, offsetof(lua50::Table, metatable)));
+
+    // No metatable: don't take the native path.
+    cc.test(metatable, metatable);
+    cc.jz(fallback);
+
+    // luaH_set() clears table->flags before luaV_settable()
+    // checks the metatable.
+    //
+    // If table == metatable, that would invalidate the cached
+    // absence bit before the check. Therefore use the fallback.
+    cc.cmp(metatable, table);
+    cc.je(fallback);
+
+    // Read metatable->flags.
+    cc.movzx(flags, byte_ptr(metatable, offsetof(lua50::Table, flags)));
+
+    // fasttm() returns NULL when this bit is set.
+    cc.test(flags, Imm(newindex_absent_mask));
+    cc.jz(fallback);
+}
+
 asmjit::Error emit_register_address(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L, int reg,
                                     asmjit::x86::Gp& address)
 {
@@ -73,6 +107,106 @@ asmjit::Error emit_copy_tvalue(asmjit::x86::Compiler& cc, const asmjit::x86::Gp&
     return cc.mov(x86::dword_ptr(destination, type_offset), type);
 }
 
+void emit_array_element_address(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L, int table_reg,
+                                int key_reg, const asmjit::Label& fallback,
+                                asmjit::x86::Gp& out_table, asmjit::x86::Gp& out_element)
+{
+    using namespace asmjit;
+    using namespace asmjit::x86;
+
+    Gp base         = cc.new_gp_ptr();
+    Gp table_object = cc.new_gp_ptr();
+    Gp key_object   = cc.new_gp_ptr();
+
+    Gp array       = cc.new_gp_ptr();
+    Gp size_array  = cc.new_gp32();
+    Gp key_integer = cc.new_gp32();
+    Gp byte_offset = cc.new_gp_ptr();
+
+    Vec key_number     = cc.new_xmm_sd();
+    Vec zero           = cc.new_xmm_sd();
+    Vec size_number    = cc.new_xmm_sd();
+    Vec integer_number = cc.new_xmm_sd();
+
+    // The native path requires a real Lua state.
+    cc.test(L, L);
+    cc.jz(fallback);
+
+    // Get L->base.
+    cc.mov(base, qword_ptr(L, offsetof(lua50::lua_State, base)));
+
+    // Get the table and key TObject addresses.
+    cc.lea(table_object, ptr(base, static_cast<int32_t>(table_reg * sizeof(lua50::TObject))));
+
+    cc.lea(key_object, ptr(base, static_cast<int32_t>(key_reg * sizeof(lua50::TObject))));
+
+    // Verify that the table operand is actually a table.
+    cc.cmp(dword_ptr(table_object, offsetof(lua50::TObject, tt)), Imm(LUA_TTABLE));
+
+    cc.jne(fallback);
+
+    // Get the actual Table* from TObject::value.gc.
+    out_table = cc.new_gp_ptr();
+
+    cc.mov(out_table, qword_ptr(table_object, offsetof(lua50::TObject, value)));
+
+    // Verify that the key operand is numeric.
+    cc.cmp(dword_ptr(key_object, offsetof(lua50::TObject, tt)), Imm(LUA_TNUMBER));
+
+    cc.jne(fallback);
+
+    // Load the numeric key.
+    cc.movsd(key_number, qword_ptr(key_object, offsetof(lua50::TObject, value)));
+
+    // Require key > 0.
+    //
+    // UCOMISD followed by JBE also rejects NaN because
+    // unordered comparisons set CF and ZF.
+    cc.xorpd(zero, zero);
+    cc.ucomisd(key_number, zero);
+    cc.jbe(fallback);
+
+    // Load table->sizearray.
+    cc.mov(size_array, dword_ptr(out_table, offsetof(lua50::Table, sizearray)));
+
+    // Require key <= sizearray.
+    cc.cvtsi2sd(size_number, size_array);
+    cc.ucomisd(key_number, size_number);
+    cc.ja(fallback);
+
+    // Convert to int and verify that the original key was integral.
+    cc.cvttsd2si(key_integer, key_number);
+    cc.cvtsi2sd(integer_number, key_integer);
+
+    cc.ucomisd(key_number, integer_number);
+    cc.jne(fallback);
+
+    // Get table->array.
+    cc.mov(array, qword_ptr(out_table, offsetof(lua50::Table, array)));
+
+    cc.test(array, array);
+    cc.jz(fallback);
+
+    // Calculate:
+    //
+    // element = table->array + (key_integer - 1)
+    //                            * sizeof(lua50::TObject)
+
+    byte_offset = cc.new_gp_ptr();
+
+    // Writing the 32-bit register zero-extends into the 64-bit register.
+    cc.mov(byte_offset.r32(), key_integer);
+
+    cc.dec(byte_offset);
+
+    cc.imul(byte_offset, byte_offset, Imm(static_cast<int32_t>(sizeof(lua50::TObject))));
+
+    out_element = cc.new_gp_ptr();
+
+    cc.mov(out_element, array);
+    cc.add(out_element, byte_offset);
+}
+
 bool needs_pc_update(lua50::OpCode op) noexcept
 {
     switch (op) {
@@ -92,6 +226,14 @@ bool needs_pc_update(lua50::OpCode op) noexcept
     case lua50::OP_FORLOOP:
     case lua50::OP_CALL:
     case lua50::OP_RETURN:
+    case lua50::OP_GETTABLE:
+    case lua50::OP_SETTABLE:
+    case lua50::OP_GETUPVAL:
+    case lua50::OP_SETUPVAL:
+    case lua50::OP_TEST:
+    case lua50::OP_EQ:
+    case lua50::OP_LT:
+    case lua50::OP_LE:
         return false;
 
     default:
@@ -320,21 +462,13 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         }
 
         case lua50::OP_GETUPVAL: {
-            InvokeNode* invoke = nullptr;
-
-            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, get_upvalue),
-                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
-                                    Imm(a), Imm(b));
+            err = emit_get_upvalue(cc, L, shim, ci, a, b, static_cast<int>(pc + 1));
 
             break;
         }
 
         case lua50::OP_SETUPVAL: {
-            InvokeNode* invoke = nullptr;
-
-            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_upvalue),
-                                    FuncSignature::build<void, void*, void*, int, int>(), invoke,
-                                    Imm(a), Imm(b));
+            err = emit_set_upvalue(cc, L, shim, ci, a, b, static_cast<int>(pc + 1));
 
             break;
         }
@@ -855,12 +989,8 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 break;
             }
 
-            InvokeNode* invoke = nullptr;
-
-            err = emit_runtime_call(
-                cc, L, shim, ci, offsetof(RuntimeShim, get_table),
-                FuncSignature::build<void, void*, void*, int, int, uint32_t, uint32_t>(), invoke,
-                Imm(a), Imm(b), Imm(static_cast<uint32_t>(key.kind)), Imm(key.index));
+            err = emit_get_table(cc, L, shim, ci, a, b, key.kind, key.index,
+                                 static_cast<int>(pc + 1));
 
             break;
         }
@@ -887,14 +1017,8 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 break;
             }
 
-            InvokeNode* invoke = nullptr;
-
-            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_table),
-                                    FuncSignature::build<void, void*, void*, int, uint32_t,
-                                                         uint32_t, uint32_t, uint32_t>(),
-                                    invoke, Imm(a), Imm(static_cast<uint32_t>(key.kind)),
-                                    Imm(key.index), Imm(static_cast<uint32_t>(value.kind)),
-                                    Imm(value.index));
+            err = emit_set_table(cc, L, shim, ci, a, key.kind, key.index, value.kind, value.index,
+                                 static_cast<int>(pc + 1));
 
             break;
         }
@@ -1028,8 +1152,241 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 break;
             }
 
-            InvokeNode* invoke     = nullptr;
-            x86::Gp     comparison = cc.new_gp32();
+            Label fallback        = cc.new_label();
+            Label have_comparison = cc.new_label();
+
+            x86::Gp comparison = cc.new_gp32();
+
+            // --------------------------------------------------------
+            // Resolve numeric constants at compile time.
+            // --------------------------------------------------------
+
+            auto get_numeric_constant = [&](const RuntimeOperand& operand, double& value) -> bool {
+                if (operand.kind != RuntimeOperandKind::Constant)
+                    return false;
+
+                const auto& constant = chunk.constants[operand.index];
+
+                if (const double* number = std::get_if<double>(&constant)) {
+                    value = *number;
+                    return true;
+                }
+
+                if (const int64_t* integer = std::get_if<int64_t>(&constant)) {
+                    value = static_cast<double>(*integer);
+                    return true;
+                }
+
+                return false;
+            };
+
+            double lhs_constant = 0.0;
+            double rhs_constant = 0.0;
+
+            const bool lhs_numeric_constant = get_numeric_constant(lhs, lhs_constant);
+
+            const bool rhs_numeric_constant = get_numeric_constant(rhs, rhs_constant);
+
+            // Non-numeric constants always use the existing Lua callback.
+            const bool has_non_numeric_constant =
+                (lhs.kind == RuntimeOperandKind::Constant && !lhs_numeric_constant) ||
+                (rhs.kind == RuntimeOperandKind::Constant && !rhs_numeric_constant);
+
+            if (!has_non_numeric_constant) {
+                // ----------------------------------------------------
+                // Native numeric comparison path.
+                // ----------------------------------------------------
+
+                const bool needs_lua_state = lhs.kind == RuntimeOperandKind::Register ||
+                                             rhs.kind == RuntimeOperandKind::Register;
+
+                if (needs_lua_state) {
+                    err = cc.test(L, L);
+                    if (err != Error::kOk)
+                        break;
+
+                    err = cc.jz(fallback);
+                    if (err != Error::kOk)
+                        break;
+                }
+
+                x86::Vec lhs_number = cc.new_xmm_sd();
+                x86::Vec rhs_number = cc.new_xmm_sd();
+
+                // ----------------------------------------------------
+                // Emit an operand into an XMM register.
+                //
+                // Numeric constants:
+                //   Loaded from AsmJit's local constant pool.
+                //
+                // Numeric registers:
+                //   Loaded directly from L->base[register].
+                //   Non-numeric registers jump to fallback.
+                // ----------------------------------------------------
+
+                auto emit_numeric_operand = [&](const RuntimeOperand& operand,
+                                                double                constant_value,
+                                                const x86::Vec&       destination) -> Error {
+                    if (operand.kind == RuntimeOperandKind::Constant) {
+                        const x86::Mem constant =
+                            cc.new_double_const(ConstPoolScope::kLocal, constant_value);
+
+                        return cc.movsd(destination, constant);
+                    }
+
+                    x86::Gp address = cc.new_gp_ptr();
+
+                    Error result =
+                        emit_register_address(cc, L, static_cast<int>(operand.index), address);
+
+                    if (result != Error::kOk)
+                        return result;
+
+                    // Check TValue type.
+                    x86::Gp type = cc.new_gp32();
+
+                    result = cc.mov(type, x86::dword_ptr(address, static_cast<int32_t>(offsetof(
+                                                                      lua50::TObject, tt))));
+
+                    if (result != Error::kOk)
+                        return result;
+
+                    result = cc.cmp(type, Imm(LUA_TNUMBER));
+
+                    if (result != Error::kOk)
+                        return result;
+
+                    result = cc.jne(fallback);
+
+                    if (result != Error::kOk)
+                        return result;
+
+                    // Load TObject::value.n.
+                    return cc.movsd(destination,
+                                    x86::qword_ptr(address, static_cast<int32_t>(
+                                                                offsetof(lua50::TObject, value))));
+                };
+
+                // Load both operands.
+                err = emit_numeric_operand(lhs, lhs_constant, lhs_number);
+
+                if (err != Error::kOk)
+                    break;
+
+                err = emit_numeric_operand(rhs, rhs_constant, rhs_number);
+
+                if (err != Error::kOk)
+                    break;
+
+                // ----------------------------------------------------
+                // SSE2 comparison.
+                // ----------------------------------------------------
+
+                Label numeric_true  = cc.new_label();
+                Label numeric_false = cc.new_label();
+
+                err = cc.ucomisd(lhs_number, rhs_number);
+
+                if (err != Error::kOk)
+                    break;
+
+                // UCOMISD sets PF when either operand is NaN.
+                // Lua comparisons with NaN must evaluate to false.
+                err = cc.jp(numeric_false);
+
+                if (err != Error::kOk)
+                    break;
+
+                switch (compare_op) {
+                case RuntimeCompareOp::Equal:
+                    err = cc.je(numeric_true);
+                    break;
+
+                case RuntimeCompareOp::Less:
+                    err = cc.jb(numeric_true);
+                    break;
+
+                case RuntimeCompareOp::LessEqual:
+                    err = cc.jbe(numeric_true);
+                    break;
+                }
+
+                if (err != Error::kOk)
+                    break;
+
+                err = cc.jmp(numeric_false);
+
+                if (err != Error::kOk)
+                    break;
+
+                // ----------------------------------------------------
+                // Numeric result.
+                // ----------------------------------------------------
+
+                err = cc.bind(numeric_true);
+
+                if (err != Error::kOk)
+                    break;
+
+                err = cc.mov(comparison, Imm(1));
+
+                if (err != Error::kOk)
+                    break;
+
+                err = cc.jmp(have_comparison);
+
+                if (err != Error::kOk)
+                    break;
+
+                err = cc.bind(numeric_false);
+
+                if (err != Error::kOk)
+                    break;
+
+                err = cc.xor_(comparison, comparison);
+
+                if (err != Error::kOk)
+                    break;
+
+                err = cc.jmp(have_comparison);
+
+                if (err != Error::kOk)
+                    break;
+            }
+
+            // --------------------------------------------------------
+            // Existing RuntimeShim fallback.
+            //
+            // Used for:
+            // - Strings.
+            // - Booleans.
+            // - Nil.
+            // - Tables.
+            // - Userdata.
+            // - Nonnumeric register operands.
+            // - Synthetic/null-state execution.
+            // --------------------------------------------------------
+
+// --------------------------------------------------------
+            // Runtime fallback.
+            // --------------------------------------------------------
+
+            err = cc.bind(fallback);
+
+            if (err != Error::kOk)
+                break;
+
+            // Save PC only when entering the runtime fallback.
+            InvokeNode* save_pc_invoke = nullptr;
+
+            err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                                    FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                                    Imm(static_cast<int>(pc + 1)));
+
+            if (err != Error::kOk)
+                break;
+
+            InvokeNode* invoke = nullptr;
 
             err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, compare),
                                     FuncSignature::build<int, void*, void*, uint32_t, uint32_t,
@@ -1042,6 +1399,15 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 break;
 
             invoke->set_ret(0, comparison);
+
+            // --------------------------------------------------------
+            // Shared comparison result.
+            // --------------------------------------------------------
+
+            err = cc.bind(have_comparison);
+
+            if (err != Error::kOk)
+                break;
 
             err = cc.cmp(comparison, Imm(a));
 
@@ -1075,8 +1441,100 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 break;
             }
 
+            Label fallback    = cc.new_label();
+            Label false_value = cc.new_label();
+            Label have_truth  = cc.new_label();
+
+            x86::Gp truth = cc.new_gp32();
+
+            // --------------------------------------------------------
+            // Native truthiness check.
+            // --------------------------------------------------------
+
+            err = cc.test(L, L);
+            if (err != Error::kOk)
+                break;
+
+            err = cc.jz(fallback);
+            if (err != Error::kOk)
+                break;
+
+            x86::Gp source = cc.new_gp_ptr();
+
+            err = emit_register_address(cc, L, static_cast<int>(b), source);
+
+            if (err != Error::kOk)
+                break;
+
+            x86::Gp type = cc.new_gp32();
+
+            err = cc.mov(
+                type, x86::dword_ptr(source, static_cast<int32_t>(offsetof(lua50::TObject, tt))));
+
+            if (err != Error::kOk)
+                break;
+
+            // Everything is truthy by default.
+            err = cc.mov(truth, Imm(1));
+            if (err != Error::kOk)
+                break;
+
+            // nil is false.
+            err = cc.cmp(type, Imm(LUA_TNIL));
+            if (err != Error::kOk)
+                break;
+
+            err = cc.je(false_value);
+            if (err != Error::kOk)
+                break;
+
+            // Non-boolean values are truthy.
+            err = cc.cmp(type, Imm(LUA_TBOOLEAN));
+            if (err != Error::kOk)
+                break;
+
+            err = cc.jne(have_truth);
+            if (err != Error::kOk)
+                break;
+
+            // Boolean: inspect TObject::value.b.
+            err = cc.cmp(
+                x86::dword_ptr(source, static_cast<int32_t>(offsetof(lua50::TObject, value))),
+                Imm(0));
+
+            if (err != Error::kOk)
+                break;
+
+            err = cc.je(false_value);
+            if (err != Error::kOk)
+                break;
+
+            err = cc.jmp(have_truth);
+            if (err != Error::kOk)
+                break;
+
+            // False result.
+            err = cc.bind(false_value);
+            if (err != Error::kOk)
+                break;
+
+            err = cc.xor_(truth, truth);
+            if (err != Error::kOk)
+                break;
+
+            err = cc.jmp(have_truth);
+            if (err != Error::kOk)
+                break;
+
+            // --------------------------------------------------------
+            // Generic fallback for null-state/synthetic execution.
+            // --------------------------------------------------------
+
+            err = cc.bind(fallback);
+            if (err != Error::kOk)
+                break;
+
             InvokeNode* invoke = nullptr;
-            x86::Gp     truth  = cc.new_gp32();
 
             err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, is_truthy),
                                     FuncSignature::build<int, void*, void*, int>(), invoke, Imm(b));
@@ -1085,6 +1543,14 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 break;
 
             invoke->set_ret(0, truth);
+
+            // --------------------------------------------------------
+            // Shared TEST logic.
+            // --------------------------------------------------------
+
+            err = cc.bind(have_truth);
+            if (err != Error::kOk)
+                break;
 
             err = cc.cmp(truth, Imm(c));
 
@@ -2393,6 +2859,641 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
     err = cc.ret();
 
     if (err != kErrorOk)
+        return err;
+
+    return cc.bind(done);
+}
+asmjit::Error Lua50X64Translator::emit_get_table(asmjit::x86::Compiler& cc,
+                                                 const asmjit::x86::Gp& L,
+                                                 const asmjit::x86::Gp& shim,
+                                                 const asmjit::x86::Gp& ci, int dst, int table_reg,
+                                                 RuntimeOperandKind key_kind, uint32_t key_index,
+                                                 int next_pc)
+{
+    using namespace asmjit;
+
+    Label fallback = cc.new_label();
+    Label done     = cc.new_label();
+
+    Error err = kErrorOk;
+
+    // Native array access currently supports register keys.
+    if (key_kind == RuntimeOperandKind::Register &&
+        key_index <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        err = cc.test(L, L);
+
+        if (err != Error::kOk)
+            return err;
+
+        // Synthetic translator tests use nullptr.
+        err = cc.jz(fallback);
+
+        if (err != Error::kOk)
+            return err;
+
+        x86::Gp table   = cc.new_gp_ptr();
+        x86::Gp element = cc.new_gp_ptr();
+
+        emit_array_element_address(cc, L, table_reg, static_cast<int>(key_index), fallback,
+                                         table, element);
+
+        // A nil array slot may invoke __index.
+        x86::Gp element_type = cc.new_gp32();
+
+        err = cc.mov(element_type,
+                     x86::dword_ptr(element, static_cast<int32_t>(offsetof(lua50::TObject, tt))));
+
+        if (err != Error::kOk)
+            return err;
+
+        err = cc.cmp(element_type, Imm(LUA_TNIL));
+
+        if (err != Error::kOk)
+            return err;
+
+        err = cc.je(fallback);
+
+        if (err != Error::kOk)
+            return err;
+
+        // Directly copy the array element into register A.
+        x86::Gp destination = cc.new_gp_ptr();
+
+        err = emit_register_address(cc, L, dst, destination);
+
+        if (err != Error::kOk)
+            return err;
+
+        err = emit_copy_tvalue(cc, element, destination);
+
+        if (err != Error::kOk)
+            return err;
+
+        err = cc.jmp(done);
+
+        if (err != Error::kOk)
+            return err;
+    }
+
+    // --------------------------------------------------------
+    // Generic fallback.
+    // --------------------------------------------------------
+
+    err = cc.bind(fallback);
+
+    if (err != Error::kOk)
+        return err;
+
+    // Only the fallback needs a saved PC because it can invoke
+    // metamethods or other Lua runtime functionality.
+    InvokeNode* save_pc_invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                            FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                            Imm(next_pc));
+
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* invoke = nullptr;
+
+    err = emit_runtime_call(
+        cc, L, shim, ci, offsetof(RuntimeShim, get_table),
+        FuncSignature::build<void, void*, void*, int, int, uint32_t, uint32_t>(), invoke, Imm(dst),
+        Imm(table_reg), Imm(static_cast<uint32_t>(key_kind)), Imm(key_index));
+
+    if (err != Error::kOk)
+        return err;
+
+    return cc.bind(done);
+}
+asmjit::Error
+Lua50X64Translator::emit_set_table(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                   const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                   int table_reg, RuntimeOperandKind key_kind, uint32_t key_index,
+                                   RuntimeOperandKind value_kind, uint32_t value_index, int next_pc)
+{
+    using namespace asmjit;
+
+    Label fallback = cc.new_label();
+    Label done     = cc.new_label();
+
+    Error err = kErrorOk;
+
+    // Native specialization:
+    // - Numeric register key.
+    // - Register value.
+    // - Array element within the table's array bounds.
+    // - Existing element, or nil element with cached absence
+    //   of __newindex on its metatable.
+    if (key_kind == RuntimeOperandKind::Register && value_kind == RuntimeOperandKind::Register &&
+        key_index <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+        value_index <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        err = cc.test(L, L);
+        if (err != Error::kOk)
+            return err;
+
+        err = cc.jz(fallback);
+        if (err != Error::kOk)
+            return err;
+
+        x86::Gp table   = cc.new_gp_ptr();
+        x86::Gp element = cc.new_gp_ptr();
+
+        emit_array_element_address(cc, L, table_reg, static_cast<int>(key_index), fallback, table,
+                                   element);
+
+        // Check whether the destination array element is nil.
+        x86::Gp element_type = cc.new_gp32();
+
+        err = cc.mov(element_type,
+                     x86::dword_ptr(element, static_cast<int32_t>(offsetof(lua50::TObject, tt))));
+
+        if (err != Error::kOk)
+            return err;
+
+        Label store_value = cc.new_label();
+
+        err = cc.cmp(element_type, Imm(LUA_TNIL));
+        if (err != Error::kOk)
+            return err;
+
+        // Existing non-nil elements can be overwritten directly.
+        err = cc.jne(store_value);
+        if (err != Error::kOk)
+            return err;
+
+        // Nil elements can only be written directly when the
+        // absence of __newindex is already cached.
+        //
+        // This check must happen before clearing table->flags.
+        emit_require_cached_no_newindex(cc, table, fallback);
+
+        err = cc.bind(store_value);
+        if (err != Error::kOk)
+            return err;
+
+        // Get the source register address.
+        x86::Gp source = cc.new_gp_ptr();
+
+        err = emit_register_address(cc, L, static_cast<int>(value_index), source);
+
+        if (err != Error::kOk)
+            return err;
+
+        // Match luaH_set(): invalidate the table's tag-method
+        // absence cache.
+        err = cc.mov(x86::byte_ptr(table, static_cast<int32_t>(offsetof(lua50::Table, flags))),
+                     Imm(0));
+
+        if (err != Error::kOk)
+            return err;
+
+        // Equivalent to setobj2t(element, source).
+        err = emit_copy_tvalue(cc, source, element);
+
+        if (err != Error::kOk)
+            return err;
+
+        err = cc.jmp(done);
+        if (err != Error::kOk)
+            return err;
+    }
+
+    // --------------------------------------------------------
+    // Generic fallback.
+    // --------------------------------------------------------
+
+    err = cc.bind(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* save_pc_invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                            FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                            Imm(next_pc));
+
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* invoke = nullptr;
+
+    err = emit_runtime_call(
+        cc, L, shim, ci, offsetof(RuntimeShim, set_table),
+        FuncSignature::build<void, void*, void*, int, uint32_t, uint32_t, uint32_t, uint32_t>(),
+        invoke, Imm(table_reg), Imm(static_cast<uint32_t>(key_kind)), Imm(key_index),
+        Imm(static_cast<uint32_t>(value_kind)), Imm(value_index));
+
+    if (err != Error::kOk)
+        return err;
+
+    return cc.bind(done);
+}
+asmjit::Error Lua50X64Translator::emit_get_upvalue(asmjit::x86::Compiler& cc,
+                                                   const asmjit::x86::Gp& L,
+                                                   const asmjit::x86::Gp& shim,
+                                                   const asmjit::x86::Gp& ci, int dst,
+                                                   uint32_t upvalue_index, int next_pc)
+{
+    using namespace asmjit;
+
+    Label fallback = cc.new_label();
+    Label done     = cc.new_label();
+
+    Error err = kErrorOk;
+
+    // --------------------------------------------------------
+    // Native GETUPVAL path.
+    // --------------------------------------------------------
+
+    err = cc.test(L, L);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(ci, ci);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // ci->base points to the first register of this function.
+    // The function object is located at ci->base - 1.
+    x86::Gp frame_base = cc.new_gp_ptr();
+
+    err = cc.mov(frame_base,
+                 x86::qword_ptr(ci, static_cast<int32_t>(offsetof(lua50::CallInfo, base))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(frame_base, frame_base);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    x86::Gp function_object = cc.new_gp_ptr();
+
+    err = cc.mov(function_object, frame_base);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.sub(function_object, Imm(static_cast<int32_t>(sizeof(lua50::TObject))));
+    if (err != Error::kOk)
+        return err;
+
+    // Verify that the function object contains a Lua function.
+    err =
+        cc.cmp(x86::dword_ptr(function_object, static_cast<int32_t>(offsetof(lua50::TObject, tt))),
+               Imm(LUA_TFUNCTION));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jne(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Get Closure* from function_object->value.
+    x86::Gp closure = cc.new_gp_ptr();
+
+    err = cc.mov(closure, x86::qword_ptr(function_object,
+                                         static_cast<int32_t>(offsetof(lua50::TObject, value))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(closure, closure);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Verify that this is a Lua closure, not a C closure.
+    err = cc.cmp(x86::byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::LClosure, isC))),
+                 Imm(0));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jne(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Check that the requested upvalue exists.
+    x86::Gp upvalue_count = cc.new_gp32();
+
+    err = cc.movzx(
+        upvalue_count,
+        x86::byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::LClosure, nupvalues))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.cmp(upvalue_count, Imm(upvalue_index + 1));
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jb(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Load closure->upvals[upvalue_index].
+    x86::Gp upvalue = cc.new_gp_ptr();
+
+    const int32_t upvalue_offset =
+        static_cast<int32_t>(offsetof(lua50::LClosure, upvals) +
+                             static_cast<std::size_t>(upvalue_index) * sizeof(lua50::UpVal*));
+
+    err = cc.mov(upvalue, x86::qword_ptr(closure, upvalue_offset));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(upvalue, upvalue);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Load UpVal::v.
+    //
+    // This works for both open and closed upvalues.
+    x86::Gp source = cc.new_gp_ptr();
+
+    err = cc.mov(source, x86::qword_ptr(upvalue, static_cast<int32_t>(offsetof(lua50::UpVal, v))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(source, source);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Get destination register address.
+    x86::Gp destination = cc.new_gp_ptr();
+
+    err = emit_register_address(cc, L, dst, destination);
+    if (err != Error::kOk)
+        return err;
+
+    // Equivalent to:
+    // setobj2s(ra, cl->upvals[B]->v);
+    err = emit_copy_tvalue(cc, source, destination);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jmp(done);
+    if (err != Error::kOk)
+        return err;
+
+    // --------------------------------------------------------
+    // Generic fallback.
+    // --------------------------------------------------------
+
+    err = cc.bind(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* save_pc_invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                            FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                            Imm(next_pc));
+
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, get_upvalue),
+                            FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(dst),
+                            Imm(static_cast<int>(upvalue_index)));
+
+    if (err != Error::kOk)
+        return err;
+
+    return cc.bind(done);
+}
+asmjit::Error Lua50X64Translator::emit_set_upvalue(asmjit::x86::Compiler& cc,
+                                                   const asmjit::x86::Gp& L,
+                                                   const asmjit::x86::Gp& shim,
+                                                   const asmjit::x86::Gp& ci, int src,
+                                                   uint32_t upvalue_index, int next_pc)
+{
+    using namespace asmjit;
+
+    Label fallback = cc.new_label();
+    Label done     = cc.new_label();
+
+    Error err = kErrorOk;
+
+    // --------------------------------------------------------
+    // Native SETUPVAL path.
+    // --------------------------------------------------------
+
+    err = cc.test(L, L);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(ci, ci);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Get ci->base.
+    x86::Gp frame_base = cc.new_gp_ptr();
+
+    err = cc.mov(frame_base,
+                 x86::qword_ptr(ci, static_cast<int32_t>(offsetof(lua50::CallInfo, base))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(frame_base, frame_base);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // The function object is at ci->base - 1.
+    x86::Gp function_object = cc.new_gp_ptr();
+
+    err = cc.mov(function_object, frame_base);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.sub(function_object, Imm(static_cast<int32_t>(sizeof(lua50::TObject))));
+
+    if (err != Error::kOk)
+        return err;
+
+    // Verify that this is a Lua function.
+    err =
+        cc.cmp(x86::dword_ptr(function_object, static_cast<int32_t>(offsetof(lua50::TObject, tt))),
+               Imm(LUA_TFUNCTION));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jne(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Get Closure*.
+    x86::Gp closure = cc.new_gp_ptr();
+
+    err = cc.mov(closure, x86::qword_ptr(function_object,
+                                         static_cast<int32_t>(offsetof(lua50::TObject, value))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(closure, closure);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Only Lua closures have the upvals[] array.
+    err = cc.cmp(x86::byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::LClosure, isC))),
+                 Imm(0));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jne(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Validate the upvalue index.
+    x86::Gp upvalue_count = cc.new_gp32();
+
+    err = cc.movzx(
+        upvalue_count,
+        x86::byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::LClosure, nupvalues))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.cmp(upvalue_count, Imm(upvalue_index + 1));
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jb(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Load closure->upvals[upvalue_index].
+    x86::Gp upvalue = cc.new_gp_ptr();
+
+    const int32_t upvalue_offset =
+        static_cast<int32_t>(offsetof(lua50::LClosure, upvals) +
+                             static_cast<std::size_t>(upvalue_index) * sizeof(lua50::UpVal*));
+
+    err = cc.mov(upvalue, x86::qword_ptr(closure, upvalue_offset));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(upvalue, upvalue);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Load UpVal::v.
+    // This points either into the Lua stack or to closed storage.
+    x86::Gp destination = cc.new_gp_ptr();
+
+    err = cc.mov(destination,
+                 x86::qword_ptr(upvalue, static_cast<int32_t>(offsetof(lua50::UpVal, v))));
+
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.test(destination, destination);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jz(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    // Get source register address.
+    x86::Gp source = cc.new_gp_ptr();
+
+    err = emit_register_address(cc, L, src, source);
+    if (err != Error::kOk)
+        return err;
+
+    // Equivalent to:
+    // setobj(cl->upvals[B]->v, ra);
+    //
+    // emit_copy_tvalue loads the source TValue before storing it,
+    // so it also handles source/destination aliasing.
+    err = emit_copy_tvalue(cc, source, destination);
+    if (err != Error::kOk)
+        return err;
+
+    err = cc.jmp(done);
+    if (err != Error::kOk)
+        return err;
+
+    // --------------------------------------------------------
+    // Generic fallback.
+    // --------------------------------------------------------
+
+    err = cc.bind(fallback);
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* save_pc_invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, save_pc),
+                            FuncSignature::build<void, void*, void*, int>(), save_pc_invoke,
+                            Imm(next_pc));
+
+    if (err != Error::kOk)
+        return err;
+
+    InvokeNode* invoke = nullptr;
+
+    err = emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_upvalue),
+                            FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(src),
+                            Imm(static_cast<int>(upvalue_index)));
+
+    if (err != Error::kOk)
         return err;
 
     return cc.bind(done);

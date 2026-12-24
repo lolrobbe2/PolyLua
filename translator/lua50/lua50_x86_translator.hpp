@@ -92,5 +92,21 @@ private:
     asmjit::Error emit_call_instruction(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
                                         const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
                                         int base, int b, int c, int next_pc);
+    asmjit::Error emit_get_table(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                 const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int dst,
+                                 int table_reg, RuntimeOperandKind key_kind, uint32_t key_index,
+                                 int next_pc);
+
+    asmjit::Error emit_set_table(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                 const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci,
+                                 int table_reg, RuntimeOperandKind key_kind, uint32_t key_index,
+                                 RuntimeOperandKind value_kind, uint32_t value_index, int next_pc);
+
+    asmjit::Error emit_get_upvalue(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                   const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int dst,
+                                   uint32_t upvalue_index, int next_pc);
+    asmjit::Error emit_set_upvalue(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
+                                   const asmjit::x86::Gp& shim, const asmjit::x86::Gp& ci, int src,
+                                   uint32_t upvalue_index, int next_pc);
 };
 } // namespace polylua

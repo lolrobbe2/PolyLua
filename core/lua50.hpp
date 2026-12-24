@@ -8,6 +8,7 @@ namespace polylua::lua50 {
 #include <lua-5.0/llimits.h>
 #include <lua-5.0/lvm.h>
 #include <lua-5.0/lua.h>
+#include <lua-5.0/ltm.h>
 
 constexpr OpCode get_opcode(Instruction i)
 {
