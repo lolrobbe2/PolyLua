@@ -4,11 +4,9 @@
 #include <core/polylua.hpp>
 
 #include <fstream>
-#include <iostream>
 #include <iterator>
 #include <memory>
 #include <string>
-#include <vector>
 
 namespace polylua::runtime::lua
 {
@@ -25,8 +23,8 @@ int LuaScriptRunner::run_file(
         return 2;
     }
 
-    const std::string source = std::string(
-        std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    const std::string source{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
     if (input.bad())
     {
         error << "Failed while reading Lua script: " << script_path.string() << '\n';
@@ -49,7 +47,7 @@ int LuaScriptRunner::run_file(
         return 3;
     }
 
-    std::string chunk_name = "@" + script_path.generic_string();
+    const std::string chunk_name = "@" + script_path.generic_string();
     const int load_status = polylua::lua50::luaL_loadbuffer(
         state, source.data(), source.size(), chunk_name.c_str());
     if (load_status != 0)
@@ -59,12 +57,37 @@ int LuaScriptRunner::run_file(
         return 4;
     }
 
-    const int execution_status = polylua::lua50::lua_pcall(state, 0, 0, 0);
-    if (execution_status != 0)
+    const int chunk_status = polylua::lua50::lua_pcall(state, 0, 0, 0);
+    if (chunk_status != 0)
     {
         error << "Lua script execution failed for '" << script_path.string()
-              << "' (status " << execution_status << ").\n";
+              << "' (status " << chunk_status << ").\n";
         return 5;
+    }
+
+    if (options.entry_mode == ScriptEntryMode::CallGlobalFunction)
+    {
+        if (options.entry_function.empty())
+        {
+            error << "The configured Lua entry function cannot be empty.\n";
+            return 6;
+        }
+
+        lua_getglobal(state, options.entry_function.c_str());
+        if (polylua::lua50::lua_type(state, -1) != LUA_TFUNCTION)
+        {
+            error << "Lua project entry function '" << options.entry_function
+                  << "' was not found or is not a function.\n";
+            return 6;
+        }
+
+        const int entry_status = polylua::lua50::lua_pcall(state, 0, 0, 0);
+        if (entry_status != 0)
+        {
+            error << "Lua project entry function '" << options.entry_function
+                  << "' failed (status " << entry_status << ").\n";
+            return 7;
+        }
     }
 
     output.flush();

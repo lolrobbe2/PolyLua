@@ -3,17 +3,31 @@
 #include "../cli/command_line.hpp"
 #include "../packaging/embedded_resources.hpp"
 #include "../packages/luarocks_environment.hpp"
+#include "../project/project_discovery.hpp"
 #include "../services/dap_runtime_service.hpp"
 #include "../services/service_manager.hpp"
 #include "../targets/runtime_target_registry.hpp"
 
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <optional>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+    #include <cstdlib>
+#else
+    #include <cerrno>
+#endif
 
 namespace polylua::runtime::app
 {
@@ -42,6 +56,15 @@ void install_signal_handlers()
         throw std::invalid_argument(
             "Unknown runtime target '" + target_id + "'. Run 'polylua targets' to list available targets.");
     return *target;
+}
+
+[[nodiscard]] std::filesystem::path absolute_normalized(const std::filesystem::path& path)
+{
+    std::error_code error;
+    std::filesystem::path absolute = std::filesystem::absolute(path, error);
+    if (error)
+        absolute = path;
+    return absolute.lexically_normal();
 }
 
 [[nodiscard]] std::filesystem::path embedded_resource_root()
@@ -80,29 +103,144 @@ void install_signal_handlers()
         metadata.native_module_version);
 }
 
+[[nodiscard]] std::string environment_value(const std::string& name)
+{
+    const char* const value = std::getenv(name.c_str());
+    return value == nullptr ? std::string{} : std::string(value);
+}
+
+void set_environment_value(const std::string& name, const std::string& value)
+{
+#if defined(_WIN32)
+    if (_putenv_s(name.c_str(), value.c_str()) != 0)
+        throw std::runtime_error("Failed to set environment variable " + name);
+#else
+    if (::setenv(name.c_str(), value.c_str(), 1) != 0)
+        throw std::runtime_error("Failed to set environment variable " + name);
+#endif
+}
+
+void apply_project_source_paths(
+    const project::LoadedProject& loaded_project,
+    const targets::RuntimeTargetMetadata& target_metadata)
+{
+    std::vector<std::string> patterns;
+    for (const std::filesystem::path& source_directory : loaded_project.config.source_paths)
+    {
+        const std::filesystem::path source_root =
+            loaded_project.location.root_directory / source_directory;
+        patterns.push_back((source_root / "?.lua").generic_string());
+        patterns.push_back((source_root / "?" / "init.lua").generic_string());
+    }
+    if (patterns.empty())
+        return;
+
+    std::ostringstream prefix;
+    for (std::size_t index = 0; index < patterns.size(); ++index)
+    {
+        if (index != 0)
+            prefix << ';';
+        prefix << patterns[index];
+    }
+
+    const std::string existing = environment_value(std::string(target_metadata.lua_path_variable));
+    const std::string combined = existing.empty()
+        ? prefix.str() + ";;"
+        : prefix.str() + ';' + existing;
+    set_environment_value(std::string(target_metadata.lua_path_variable), combined);
+}
+
+[[nodiscard]] std::vector<std::filesystem::path> project_rocks_trees(
+    const project::LoadedProject& loaded_project,
+    const std::vector<std::filesystem::path>& command_line_trees)
+{
+    std::vector<std::filesystem::path> result = command_line_trees;
+    for (const std::filesystem::path& tree : loaded_project.config.packages.rocks_trees)
+    {
+        result.push_back(tree.is_absolute()
+            ? tree
+            : loaded_project.location.root_directory / tree);
+    }
+    return result;
+}
+
 [[nodiscard]] int run_script(
     const cli::CommandLineOptions& options,
     const targets::RuntimeTargetRegistry& registry)
 {
-    const targets::IRuntimeTarget& target = require_target(registry, options.target_id);
+    const std::filesystem::path discovery_start = !options.project_directory.empty()
+        ? options.project_directory
+        : (!options.script_path.empty() ? options.script_path : std::filesystem::current_path());
+    const std::optional<project::LoadedProject> loaded_project =
+        project::ProjectLoader::load(discovery_start);
 
-    std::error_code path_error;
-    std::filesystem::path script_path =
-        std::filesystem::absolute(options.script_path, path_error);
-    if (path_error)
+    if (options.script_path.empty() && !loaded_project.has_value())
+        throw std::invalid_argument(
+            "No script was provided and no PolyLua project or main.lua was found. "
+            "Use 'polylua run <script.lua>' or create polylua.project.json.");
+
+    const bool use_project_entry = loaded_project.has_value() && options.script_path.empty();
+    std::filesystem::path script_path;
+    targets::RuntimeEntryPoint entry_point;
+    std::string target_id = options.target_id;
+    std::filesystem::path project_directory;
+
+    if (loaded_project.has_value())
+    {
+        project_directory = loaded_project->location.root_directory;
+        if (!options.target_explicit)
+            target_id = loaded_project->config.runtime_target;
+
+        if (use_project_entry)
+        {
+            script_path = project_directory / loaded_project->config.entry.file;
+            entry_point.mode = loaded_project->config.entry.mode == project::EntryPointMode::CallMain
+                ? targets::EntryPointMode::CallGlobalFunction
+                : targets::EntryPointMode::Chunk;
+            entry_point.function_name = loaded_project->config.entry.function;
+        }
+        else
+        {
+            script_path = options.script_path;
+            const std::filesystem::path configured_entry =
+                absolute_normalized(project_directory / loaded_project->config.entry.file);
+            if (absolute_normalized(script_path) == configured_entry)
+            {
+                entry_point.mode = loaded_project->config.entry.mode == project::EntryPointMode::CallMain
+                    ? targets::EntryPointMode::CallGlobalFunction
+                    : targets::EntryPointMode::Chunk;
+                entry_point.function_name = loaded_project->config.entry.function;
+            }
+        }
+    }
+    else
+    {
         script_path = options.script_path;
+        project_directory = absolute_normalized(script_path).parent_path();
+    }
 
-    std::filesystem::path project_directory = script_path.parent_path();
-    if (project_directory.empty())
-        project_directory = std::filesystem::current_path();
+    script_path = absolute_normalized(script_path);
+    const targets::IRuntimeTarget& target = require_target(registry, target_id);
 
-    const packages::LuaRocksEnvironment rocks_environment =
-        create_rocks_environment(target, project_directory, options.rocks_trees);
-    rocks_environment.apply_to_process();
+    const bool use_luarocks = !loaded_project.has_value() ||
+        loaded_project->config.packages.luarocks || !options.rocks_trees.empty();
+    if (use_luarocks)
+    {
+        const std::vector<std::filesystem::path> rocks_trees = loaded_project.has_value()
+            ? project_rocks_trees(*loaded_project, options.rocks_trees)
+            : options.rocks_trees;
+        const packages::LuaRocksEnvironment rocks_environment =
+            create_rocks_environment(target, project_directory, rocks_trees);
+        rocks_environment.apply_to_process();
+    }
 
-    return target.run_file(
+    if (loaded_project.has_value())
+        apply_project_source_paths(*loaded_project, target.metadata());
+
+    return target.run_entrypoint(
         script_path,
         options.jit_threshold,
+        entry_point,
         std::cout,
         std::cerr);
 }

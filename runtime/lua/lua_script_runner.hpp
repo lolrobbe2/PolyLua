@@ -3,12 +3,21 @@
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
+#include <string>
 
 namespace polylua::runtime::lua
 {
+enum class ScriptEntryMode
+{
+    Chunk,
+    CallGlobalFunction
+};
+
 struct ScriptRunOptions final
 {
     std::uint32_t jit_threshold = 1;
+    ScriptEntryMode entry_mode = ScriptEntryMode::Chunk;
+    std::string entry_function = "main";
 };
 
 class LuaScriptRunner final

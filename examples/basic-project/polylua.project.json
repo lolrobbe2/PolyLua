@@ -1,0 +1,24 @@
+{
+  "name": "BasicProject",
+  "version": "1.0.0",
+  "runtime": {
+    "target": "lua50-x64"
+  },
+  "entry": {
+    "file": "main.lua",
+    "mode": "call-main",
+    "function": "main"
+  },
+  "debug": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 4711
+  },
+  "packages": {
+    "luarocks": true,
+    "rocksTrees": ["vendor/rocks"]
+  },
+  "paths": {
+    "source": ["src"]
+  }
+}

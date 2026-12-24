@@ -107,6 +107,11 @@ CommandLineOptions parse_command_line(int argc, char** argv)
             (options.command == Command::Run || options.command == Command::RocksPath))
         {
             options.target_id = require_value(argc, argv, index, argument);
+            options.target_explicit = true;
+        }
+        else if (argument == "--project" && options.command == Command::Run)
+        {
+            options.project_directory = require_value(argc, argv, index, argument);
         }
         else if (argument == "--rocks-tree" &&
                  (options.command == Command::Run || options.command == Command::RocksPath))
@@ -147,10 +152,6 @@ CommandLineOptions parse_command_line(int argc, char** argv)
         }
     }
 
-    if (options.command == Command::Run && options.script_path.empty())
-        throw std::invalid_argument(
-            "Usage: polylua run <script.lua> [--target ID] [--jit | --interpreter | --jit-threshold N]");
-
     return options;
 }
 
@@ -159,20 +160,21 @@ void print_help()
     std::cout
         << "PolyLua Runtime\n"
         << "Usage:\n"
-        << "  polylua run <script.lua> [--target ID] [--jit | --interpreter | --jit-threshold N]\n"
-        << "                   [--rocks-tree DIR]\n"
+        << "  polylua run [script.lua] [--project DIR] [--target ID]\n"
+        << "                   [--jit | --interpreter | --jit-threshold N] [--rocks-tree DIR]\n"
         << "  polylua targets\n"
         << "  polylua dap [--host ADDRESS] [--port PORT]\n"
         << "  polylua rocks path [--target ID] [--rocks-tree DIR]\n"
         << "  polylua --version\n"
         << "  polylua --help\n\n"
         << "Commands:\n"
-        << "  run       Execute a script using a registered adapter/translator target.\n"
+        << "  run       Run a script or discover a PolyLua project in the current directory.\n"
         << "  targets   List available adapter/translator combinations.\n"
         << "  dap       Start the Debug Adapter Protocol TCP endpoint.\n"
         << "  rocks     Show LuaRocks search paths for a selected target.\n\n"
         << "Options:\n"
-        << "  --target ID         Select a registered adapter/translator target.\n"
+        << "  --project DIR       Select a project directory explicitly.\n"
+        << "  --target ID         Override the project's runtime target.\n"
         << "  --interpreter       Disable JIT compilation.\n"
         << "  --jit               Enable JIT compilation at the first execution.\n"
         << "  --jit-threshold N   Set the JIT compilation threshold.\n"
