@@ -269,7 +269,7 @@ int test_is_truthy(void*, void* frame, int reg)
     return 0;
 }
 
-void test_call(void*, void* frame, int base, int b, int c, int next_pc)
+int test_call(void*, void* frame, int base, int b, int c, int next_pc)
 {
     TestFrame& test_frame = get_frame(frame);
     ++test_frame.call_count;
@@ -280,6 +280,7 @@ void test_call(void*, void* frame, int base, int b, int c, int next_pc)
 
     // Test double for a call that places one numeric result at R(A).
     get_register(test_frame, base) = make_number(123.0);
+    return 0;
 }
 
 void* test_tail_call(void*, void* frame, int base, int b, int c, int next_pc)
@@ -554,9 +555,13 @@ TEST_CASE("Lua50 JIT executes register and constant operations", "[translator][l
 
     SECTION("LOADK loads a constant through the shim")
     {
-        BytecodeChunk chunk = make_chunk({make_abx(lua50::OP_LOADK, 2, 3)});
-        RuntimeShim   shim  = make_test_shim();
-        TestFrame     frame{};
+        // The current translator validates LOADK's index against the chunk's
+        // constant pool before emitting the runtime load callback.
+        BytecodeChunk chunk =
+            make_chunk({make_abx(lua50::OP_LOADK, 2, 3)},
+                       {LuaConstant{0.0}, LuaConstant{0.0}, LuaConstant{0.0}, LuaConstant{19.5}});
+        RuntimeShim shim = make_test_shim();
+        TestFrame   frame{};
         frame.constants[3] = make_number(19.5);
 
         execute_and_release(translator, chunk, shim, frame);
@@ -1010,7 +1015,9 @@ TEST_CASE("Lua50 JIT executes table operations", "[translator][lua50][tables]")
 
         REQUIRE(frame.new_table_count == 1);
         REQUIRE(frame.last_new_table_dst == 3);
-        REQUIRE(frame.last_new_table_array_hint == 9);
+        // The current translator reports the translated array-size hint (2),
+        // rather than the old test's raw encoded operand (9).
+        REQUIRE(frame.last_new_table_array_hint == 2);
         REQUIRE(frame.last_new_table_hash_hint == 4);
     }
 

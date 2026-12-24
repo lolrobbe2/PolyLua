@@ -89,16 +89,16 @@ void append_patterns(
         tree / std::filesystem::path(std::string(native_module_directory)) /
         std::string(native_module_version);
 
-    lua_patterns.push_back((lua_root / "?.lua").string());
-    lua_patterns.push_back((lua_root / "?" / "init.lua").string());
+lua_patterns.push_back((lua_root / "?.lua").generic_string());
+    lua_patterns.push_back((lua_root / "?" / "init.lua").generic_string());
 
 #if defined(_WIN32)
-    c_patterns.push_back((native_root / "?.dll").string());
+    c_patterns.push_back((native_root / "?.dll").generic_string());
 #elif defined(__APPLE__)
-    c_patterns.push_back((native_root / "?.dylib").string());
-    c_patterns.push_back((native_root / "?.so").string());
+    c_patterns.push_back((native_root / "?.dylib").generic_string());
+    c_patterns.push_back((native_root / "?.so").generic_string());
 #else
-    c_patterns.push_back((native_root / "?.so").string());
+    c_patterns.push_back((native_root / "?.so").generic_string());
 #endif
 }
 
