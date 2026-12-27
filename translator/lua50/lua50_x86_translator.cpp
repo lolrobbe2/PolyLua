@@ -1,6 +1,10 @@
 #include <core/lua50.hpp>
+#include <translator/emitter_x86.hpp>
 #include <translator/lua50/lua50_x86_translator.hpp>
 #include <translator/lua50/lua50_x86_translator_metrics.hpp>
+#include <translator/lua50/mem/lua_state.hpp>
+#include <translator/lua50/mem/call_info.hpp>
+
 
 #include <chrono>
 #include <cmath>
@@ -85,49 +89,8 @@ private:
 };
 
 // -----------------------------------------------------------------------------
-// Small emission helpers
+// Runtime invocation helper
 // -----------------------------------------------------------------------------
-
-inline void emit_branch_if_zero(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& value,
-                                const asmjit::Label& target)
-{
-    cc.test(value, value);
-    cc.jz(target);
-}
-
-inline void emit_branch_if_not_zero(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& value,
-                                    const asmjit::Label& target)
-{
-    cc.test(value, value);
-    cc.jnz(target);
-}
-
-inline void emit_branch_if_equal(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& value,
-                                 int expected, const asmjit::Label& target)
-{
-    cc.cmp(value, asmjit::Imm(expected));
-    cc.je(target);
-}
-
-inline void emit_branch_if_not_equal(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& value,
-                                     int expected, const asmjit::Label& target)
-{
-    cc.cmp(value, asmjit::Imm(expected));
-    cc.jne(target);
-}
-
-inline void emit_branch_if_not_equal(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& lhs,
-                                     const asmjit::x86::Gp& rhs, const asmjit::Label& target)
-{
-    cc.cmp(lhs, rhs);
-    cc.jne(target);
-}
-
-inline void emit_null_state_fallback(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
-                                     const asmjit::Label& fallback)
-{
-    emit_branch_if_zero(cc, L, fallback);
-}
 
 template <typename... Args>
 inline asmjit::InvokeNode* emit_direct_call(asmjit::x86::Compiler& cc, uint64_t target,
@@ -149,12 +112,14 @@ inline asmjit::InvokeNode* emit_direct_call(asmjit::x86::Compiler& cc, uint64_t 
 
 inline asmjit::x86::Gp emit_load_register_base(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L)
 {
-    using namespace asmjit;
+    LuaX86Emitter     emit(cc);
+    const LuaStateMem lua(L);
 
-    x86::Gp base = cc.new_gp_ptr();
-    cc.mov(base, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, base))));
+    asmjit::x86::Gp base = cc.new_gp_ptr();
+    emit.mov(base, lua.base);
+
     return base;
-}
+}   
 
 inline asmjit::x86::Gp emit_register_address_from_base(asmjit::x86::Compiler& cc,
                                                        const asmjit::x86::Gp& base, int reg)
@@ -192,7 +157,7 @@ inline asmjit::x86::Gp emit_load_tvalue_type(asmjit::x86::Compiler& cc,
 inline void emit_require_tvalue_type(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& type,
                                      int expected, const asmjit::Label& fallback)
 {
-    emit_branch_if_not_equal(cc, type, expected, fallback);
+    LuaX86Emitter(cc).branch_if_not_equal(type, expected, fallback);
 }
 
 inline void emit_load_tvalue_number(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& address,
@@ -248,14 +213,13 @@ void emit_lua_truthiness(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& sourc
     const Gp type = emit_load_tvalue_type(cc, source);
 
     cc.mov(result, Imm(1));
-    emit_branch_if_equal(cc, type, LUA_TNIL, false_value);
+    LuaX86Emitter(cc).branch_if_equal(type, LUA_TNIL, false_value);
 
-    cc.cmp(type, Imm(LUA_TBOOLEAN));
-    cc.jne(have_result);
+    LuaX86Emitter(cc).branch_if_not_equal(type, LUA_TBOOLEAN, have_result);
 
-    cc.cmp(dword_ptr(source, static_cast<int32_t>(offsetof(lua50::TObject, value))), Imm(0));
-    cc.je(false_value);
-    cc.jmp(have_result);
+    LuaX86Emitter(cc).branch_if_equal(
+        dword_ptr(source, static_cast<int32_t>(offsetof(lua50::TObject, value))), 0, false_value);
+    LuaX86Emitter(cc).jump(have_result);
 }
 
 // Implements Lua 5.0's luaC_checkGC macro after the result is rooted.
@@ -264,8 +228,11 @@ void emit_lua_gc_check(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L)
     using namespace asmjit;
     using namespace asmjit::x86;
 
+    LuaX86Emitter     emit(cc);
+    const LuaStateMem lua(L);
+
     const Gp global = cc.new_gp_ptr();
-    cc.mov(global, ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, l_G))));
+    emit.mov(global, lua.l_G);
 
     Label no_collection = cc.new_label();
 
@@ -277,8 +244,7 @@ void emit_lua_gc_check(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L)
                qword_ptr(global, static_cast<int32_t>(offsetof(lua50::global_State, nblocks))));
         cc.mov(threshold,
                qword_ptr(global, static_cast<int32_t>(offsetof(lua50::global_State, GCthreshold))));
-        cc.cmp(allocated, threshold);
-        cc.jb(no_collection);
+        emit.branch_if_below(allocated, threshold, no_collection);
     } else if constexpr (sizeof(lua50::lu_mem) == sizeof(uint32_t)) {
         const Gp allocated = cc.new_gp32();
         const Gp threshold = cc.new_gp32();
@@ -287,8 +253,7 @@ void emit_lua_gc_check(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L)
                dword_ptr(global, static_cast<int32_t>(offsetof(lua50::global_State, nblocks))));
         cc.mov(threshold,
                dword_ptr(global, static_cast<int32_t>(offsetof(lua50::global_State, GCthreshold))));
-        cc.cmp(allocated, threshold);
-        cc.jb(no_collection);
+        emit.branch_if_below(allocated, threshold, no_collection);
     } else {
         static_assert(sizeof(lua50::lu_mem) == sizeof(uint32_t) ||
                           sizeof(lua50::lu_mem) == sizeof(uint64_t),
@@ -297,11 +262,10 @@ void emit_lua_gc_check(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L)
 
     const uint64_t collect_address =
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaC_collectgarbage));
-    InvokeNode* collect =
-        emit_direct_call(cc, collect_address, FuncSignature::build<void, void*>(), L);
-    (void)collect;
 
-    cc.bind(no_collection);
+    emit_direct_call(cc, collect_address, FuncSignature::build<void, void*>(), L);
+
+    emit.bind(no_collection);
 }
 
 // -----------------------------------------------------------------------------
@@ -343,17 +307,16 @@ void emit_create_closure_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
 
     Gp parent_proto = cc.new_gp_ptr();
     cc.mov(parent_proto, ptr(parent_closure, static_cast<int32_t>(offsetof(lua50::LClosure, p))));
-    emit_branch_if_zero(cc, parent_proto, fallback);
+    LuaX86Emitter(cc).branch_if_zero(parent_proto, fallback);
 
     Gp proto_count = cc.new_gp32();
     cc.mov(proto_count,
            dword_ptr(parent_proto, static_cast<int32_t>(offsetof(lua50::Proto, sizep))));
-    cc.cmp(proto_count, Imm(child_proto_index));
-    cc.jbe(fallback);
+    LuaX86Emitter(cc).branch_if_below_or_equal(proto_count, child_proto_index, fallback);
 
     Gp child_protos = cc.new_gp_ptr();
     cc.mov(child_protos, ptr(parent_proto, static_cast<int32_t>(offsetof(lua50::Proto, p))));
-    emit_branch_if_zero(cc, child_protos, fallback);
+    LuaX86Emitter(cc).branch_if_zero(child_protos, fallback);
 
     const size_t proto_offset = static_cast<size_t>(child_proto_index) * sizeof(lua50::Proto*);
     if (proto_offset > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
@@ -361,13 +324,13 @@ void emit_create_closure_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
 
     Gp child_proto = cc.new_gp_ptr();
     cc.mov(child_proto, ptr(child_protos, static_cast<int32_t>(proto_offset)));
-    emit_branch_if_zero(cc, child_proto, fallback);
+    LuaX86Emitter(cc).branch_if_zero(child_proto, fallback);
 
     Gp child_upvalue_count = cc.new_gp32();
     cc.movzx(child_upvalue_count,
              byte_ptr(child_proto, static_cast<int32_t>(offsetof(lua50::Proto, nups))));
-    cc.cmp(child_upvalue_count, Imm(static_cast<int>(capture_count)));
-    cc.jne(fallback);
+    LuaX86Emitter(cc).branch_if_not_equal(child_upvalue_count, static_cast<int32_t>(capture_count),
+                                          fallback);
 
     Gp parent_upvalue_count = cc.new_gp32();
     cc.movzx(parent_upvalue_count,
@@ -386,8 +349,7 @@ void emit_create_closure_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
         if (parent_index < 0)
             throw AsmJitCompileFailure{Error::kInvalidArgument};
 
-        cc.cmp(parent_upvalue_count, Imm(parent_index + 1));
-        cc.jb(fallback);
+        LuaX86Emitter(cc).branch_if_below(parent_upvalue_count, parent_index + 1, fallback);
 
         const size_t upvalue_offset = offsetof(lua50::LClosure, upvals) +
                                       static_cast<size_t>(parent_index) * sizeof(lua50::UpVal*);
@@ -398,7 +360,7 @@ void emit_create_closure_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
 
         Gp inherited = cc.new_gp_ptr();
         cc.mov(inherited, qword_ptr(parent_closure, static_cast<int32_t>(upvalue_offset)));
-        emit_branch_if_zero(cc, inherited, fallback);
+        LuaX86Emitter(cc).branch_if_zero(inherited, fallback);
         inherited_upvalues[index] = inherited;
     }
 
@@ -465,7 +427,7 @@ void emit_create_closure_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
            new_closure);
 
     emit_lua_gc_check(cc, L);
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 }
 
 inline asmjit::x86::Gp emit_proto_constant_address(asmjit::x86::Compiler& cc,
@@ -506,7 +468,7 @@ inline asmjit::x86::Gp emit_rk_object_address(asmjit::x86::Compiler& cc,
         return emit_proto_constant_address(cc, closure, index);
     }
 
-    cc.jmp(fallback);
+    LuaX86Emitter(cc).jump(fallback);
     return cc.new_gp_ptr();
 }
 
@@ -549,12 +511,11 @@ void emit_table_raw_lookup(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L, 
                            RuntimeOperandKind key_kind, uint32_t key_index,
                            const asmjit::Label& fallback, asmjit::x86::Gp& out_table,
                            asmjit::x86::Gp& out_slot, asmjit::x86::Gp& out_base,
-                           asmjit::x86::Gp* out_table_object = nullptr, bool state_checked = false)
+                           asmjit::x86::Gp* out_table_object = nullptr)
 {
     using namespace asmjit;
 
-    if (!state_checked)
-        emit_null_state_fallback(cc, L, fallback);
+    // Callers enter this helper only after selecting the non-null L path.
     out_base = emit_load_register_base(cc, L);
 
     const x86::Gp table_object = emit_register_address_from_base(cc, out_base, table_reg);
@@ -590,34 +551,28 @@ void emit_require_cached_no_newindex(asmjit::x86::Compiler& cc, const asmjit::x8
     cc.mov(metatable, qword_ptr(table, static_cast<int32_t>(offsetof(lua50::Table, metatable))));
 
     // No metatable means there cannot be an __newindex method.
-    cc.test(metatable, metatable);
-    cc.jz(no_metatable);
+    LuaX86Emitter(cc).branch_if_zero(metatable, no_metatable);
 
     // A self-metatable invalidates the simple absence-cache assumption.
-    cc.cmp(metatable, table);
-    cc.je(fallback);
+    LuaX86Emitter(cc).branch_if_equal(metatable, table, fallback);
 
     cc.movzx(flags, byte_ptr(metatable, static_cast<int32_t>(offsetof(lua50::Table, flags))));
 
-    cc.test(flags, Imm(mask));
-    cc.jz(fallback);
+    LuaX86Emitter(cc).branch_if_bits_clear(flags, mask, fallback);
 
-    cc.bind(no_metatable);
+    LuaX86Emitter(cc).bind(no_metatable);
 }
 
 void emit_array_element_address(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L, int table_reg,
                                 RuntimeOperandKind key_kind, uint32_t key_index,
                                 const asmjit::Label& fallback, asmjit::x86::Gp& out_table,
                                 asmjit::x86::Gp& out_element, asmjit::x86::Gp* out_base = nullptr,
-                                asmjit::x86::Gp* out_table_object = nullptr,
-                                bool             state_checked    = false)
+                                asmjit::x86::Gp* out_table_object = nullptr)
 {
     using namespace asmjit;
     using namespace asmjit::x86;
 
-    if (!state_checked)
-        emit_null_state_fallback(cc, L, fallback);
-
+    // Every caller has already selected the non-null Lua-state path.
     Gp base = emit_load_register_base(cc, L);
     if (out_base != nullptr)
         *out_base = base;
@@ -649,43 +604,40 @@ void emit_array_element_address(asmjit::x86::Compiler& cc, const asmjit::x86::Gp
     // fractional and NaN values. An out-of-range CVTTSD2SI result is INT_MIN,
     // which is rejected by the signed <= 0 test.
     cc.cvttsd2si(key_integer, key_number);
-    cc.cmp(key_integer, Imm(0));
-    cc.jle(fallback);
+    LuaX86Emitter(cc).branch_if_less_or_equal(key_integer, 0, fallback);
 
     cc.cvtsi2sd(integer_number, key_integer);
-    cc.ucomisd(key_number, integer_number);
-    cc.jne(fallback);
+    LuaX86Emitter(cc).compare_double(key_number, integer_number).branch_if_not_equal(fallback);
 
     cc.mov(size_array,
            dword_ptr(out_table, static_cast<int32_t>(offsetof(lua50::Table, sizearray))));
-    cc.cmp(key_integer, size_array);
-    cc.ja(fallback);
+    LuaX86Emitter(cc).branch_if_above(key_integer, size_array, fallback);
 
     cc.mov(array, qword_ptr(out_table, static_cast<int32_t>(offsetof(lua50::Table, array))));
-    emit_branch_if_zero(cc, array, fallback);
+    LuaX86Emitter(cc).branch_if_zero(array, fallback);
 
     cc.mov(byte_offset.r32(), key_integer);
-    cc.dec(byte_offset);
+    LuaX86Emitter(cc).dec(byte_offset);
     cc.imul(byte_offset, byte_offset, Imm(static_cast<int32_t>(sizeof(lua50::TObject))));
 
     out_element = cc.new_gp_ptr();
     cc.mov(out_element, array);
-    cc.add(out_element, byte_offset);
+    LuaX86Emitter(cc).add(out_element, byte_offset);
 }
 
 // SETLIST uses keys blockBase + 1 through blockBase + count. This fast path
 // only writes into an already allocated array range; it never grows a table.
 void emit_set_list_array_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86::Gp& L,
                                    int table_reg, int block_base, int fixed_count,
-                                   bool open_results, const asmjit::Label& fallback,
-                                   bool state_checked = false)
+                                   bool open_results, const asmjit::Label& fallback)
 {
     using namespace asmjit;
     using namespace asmjit::x86;
 
-    if (!state_checked)
-        emit_null_state_fallback(cc, L, fallback);
+    LuaX86Emitter     emit(cc);
+    const LuaStateMem lua(L);
 
+    // OP_SETLIST selects this path only after checking L != nullptr.
     const Gp base         = emit_load_register_base(cc, L);
     const Gp table_object = emit_register_address_from_base(cc, base, table_reg);
 
@@ -703,12 +655,11 @@ void emit_set_list_array_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
         }
 
         const int required_array_size = block_base + fixed_count;
-        cc.cmp(size_array, Imm(required_array_size));
-        cc.jb(fallback);
+        LuaX86Emitter(cc).branch_if_below(size_array, required_array_size, fallback);
 
         const Gp array = cc.new_gp_ptr();
         cc.mov(array, qword_ptr(table, static_cast<int32_t>(offsetof(lua50::Table, array))));
-        emit_branch_if_zero(cc, array, fallback);
+        LuaX86Emitter(cc).branch_if_zero(array, fallback);
 
         // count is compile-time constant for OP_SETLIST. Reuse scratch
         // registers instead of allocating temporaries for every element.
@@ -737,41 +688,35 @@ void emit_set_list_array_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
     const Gp first_value = emit_register_address_from_base(cc, base, table_reg + 1);
 
     const Gp top = cc.new_gp_ptr();
-    cc.mov(top, ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, top))));
-    cc.cmp(top, first_value);
-    cc.jb(fallback);
+    emit.mov(top, lua.top).branch_if_below(top, first_value, fallback);
 
     const Gp current_ci = cc.new_gp_ptr();
-    cc.mov(current_ci, ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))));
-    emit_branch_if_zero(cc, current_ci, fallback);
+    emit.mov(current_ci, lua.ci).branch_if_zero(current_ci, fallback);
 
     const Gp count_bytes = cc.new_gp64();
     cc.mov(count_bytes, top);
-    cc.sub(count_bytes, first_value);
+    LuaX86Emitter(cc).sub(count_bytes, first_value);
 
     // Stack slots are TObject-aligned. Keep the guard so corrupted or
     // synthetic stack state falls back instead of truncating the count.
-    cc.test(count_bytes, Imm(static_cast<int32_t>(sizeof(lua50::TObject) - 1)));
-    cc.jnz(fallback);
+    LuaX86Emitter(cc).branch_if_bits_set(
+        count_bytes, static_cast<uint32_t>(sizeof(lua50::TObject) - 1), fallback);
     cc.shr(count_bytes, Imm(4));
 
     Label copied = cc.new_label();
-    cc.test(count_bytes, count_bytes);
-    cc.jz(copied);
+    LuaX86Emitter(cc).branch_if_zero(count_bytes, copied);
 
     // The highest destination index must fit in the existing array.
-    cc.cmp(size_array, Imm(block_base));
-    cc.jb(fallback);
+    LuaX86Emitter(cc).branch_if_below(size_array, block_base, fallback);
 
     const Gp capacity = cc.new_gp64();
     cc.mov(capacity.r32(), size_array);
-    cc.sub(capacity, Imm(block_base));
-    cc.cmp(count_bytes, capacity);
-    cc.ja(fallback);
+    LuaX86Emitter(cc).sub(capacity, block_base);
+    LuaX86Emitter(cc).branch_if_above(count_bytes, capacity, fallback);
 
     const Gp array = cc.new_gp_ptr();
     cc.mov(array, qword_ptr(table, static_cast<int32_t>(offsetof(lua50::Table, array))));
-    emit_branch_if_zero(cc, array, fallback);
+    LuaX86Emitter(cc).branch_if_zero(array, fallback);
 
     Gp source = cc.new_gp_ptr();
     cc.mov(source, first_value);
@@ -784,23 +729,24 @@ void emit_set_list_array_fast_path(asmjit::x86::Compiler& cc, const asmjit::x86:
     cc.mov(count, count_bytes.r32());
     const Gp copy_scratch = cc.new_gp64();
 
-    Label loop = cc.new_label();
-    cc.bind(loop);
-    cc.test(count, count);
-    cc.jz(copied);
+    LuaX86Emitter(cc).while_loop(
+        [&](LuaX86Emitter& loop_emitter, const Label& done) {
+            loop_emitter.branch_if_zero(count, done);
+        },
+        [&](LuaX86Emitter& loop_emitter) {
+            emit_copy_tvalue(cc, source, destination, copy_scratch);
+            loop_emitter.add(source, static_cast<int32_t>(sizeof(lua50::TObject)))
+                .add(destination, static_cast<int32_t>(sizeof(lua50::TObject)))
+                .dec(count);
+        });
 
-    emit_copy_tvalue(cc, source, destination, copy_scratch);
-    cc.add(source, Imm(static_cast<int32_t>(sizeof(lua50::TObject))));
-    cc.add(destination, Imm(static_cast<int32_t>(sizeof(lua50::TObject))));
-    cc.dec(count);
-    cc.jmp(loop);
-
-    cc.bind(copied);
+    LuaX86Emitter(cc).bind(copied);
 
     // Match the OP_SETLISTO stack-top reset.
-    const Gp frame_top = cc.new_gp_ptr();
-    cc.mov(frame_top, ptr(current_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, top))));
-    cc.mov(ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, top))), frame_top);
+    const Gp             frame_top = cc.new_gp_ptr();
+    const LuaCallInfoMem current_call_info(current_ci);
+
+    emit.mov(frame_top, current_call_info.top).mov(lua.top, frame_top);
 }
 
 // -----------------------------------------------------------------------------
@@ -858,20 +804,18 @@ void emit_string_order_comparison(asmjit::x86::Compiler& cc, const asmjit::x86::
     x86::Gp order = cc.new_gp32();
     invoke->set_ret(0, order);
 
-    Label string_true = cc.new_label();
-    cc.cmp(order, Imm(0));
+    // Default to false and only materialize true on a successful comparison.
+    LuaX86Emitter(cc).xor_(comparison, comparison);
+    LuaX86Emitter(cc).if_then(
+        [&](LuaX86Emitter&, const Label& done) {
+            if (op == lua50::OP_LT)
+                LuaX86Emitter(cc).branch_if_greater_or_equal(order, 0, done);
+            else
+                LuaX86Emitter(cc).branch_if_greater(order, 0, done);
+        },
+        [&](LuaX86Emitter& branch) { branch.mov(comparison, 1); });
 
-    if (op == lua50::OP_LT)
-        cc.jl(string_true);
-    else
-        cc.jle(string_true);
-
-    cc.xor_(comparison, comparison);
-    cc.jmp(have_comparison);
-
-    cc.bind(string_true);
-    cc.mov(comparison, Imm(1));
-    cc.jmp(have_comparison);
+    LuaX86Emitter(cc).jump(have_comparison);
 }
 
 void emit_numeric_comparison(asmjit::x86::Compiler& cc, const asmjit::x86::Vec& lhs,
@@ -881,33 +825,30 @@ void emit_numeric_comparison(asmjit::x86::Compiler& cc, const asmjit::x86::Vec& 
 {
     using namespace asmjit;
 
-    Label numeric_true  = cc.new_label();
-    Label numeric_false = cc.new_label();
+    // NaN/unordered comparisons are false, as in Lua's numeric comparison.
+    LuaX86Emitter(cc).xor_(comparison, comparison);
+    LuaX86Emitter(cc).if_then(
+        [&](LuaX86Emitter&, const Label& done) {
+            LuaX86Emitter(cc).compare_double(lhs, rhs).branch_if_unordered(done);
 
-    cc.ucomisd(lhs, rhs);
-    cc.jp(numeric_false);
+            switch (op) {
+            case RuntimeCompareOp::Equal:
+                LuaX86Emitter(cc).branch_if_not_equal(done);
+                break;
+            case RuntimeCompareOp::Less:
+                LuaX86Emitter(cc).branch_if_above_or_equal(done);
+                break;
+            case RuntimeCompareOp::LessEqual:
+                LuaX86Emitter(cc).branch_if_above(done);
+                break;
+            default:
+                LuaX86Emitter(cc).jump(done);
+                break;
+            }
+        },
+        [&](LuaX86Emitter& branch) { branch.mov(comparison, 1); });
 
-    switch (op) {
-    case RuntimeCompareOp::Equal:
-        cc.je(numeric_true);
-        break;
-    case RuntimeCompareOp::Less:
-        cc.jb(numeric_true);
-        break;
-    case RuntimeCompareOp::LessEqual:
-        cc.jbe(numeric_true);
-        break;
-    }
-
-    cc.jmp(numeric_false);
-
-    cc.bind(numeric_true);
-    cc.mov(comparison, Imm(1));
-    cc.jmp(have_comparison);
-
-    cc.bind(numeric_false);
-    cc.xor_(comparison, comparison);
-    cc.jmp(have_comparison);
+    LuaX86Emitter(cc).jump(have_comparison);
 }
 
 // -----------------------------------------------------------------------------
@@ -938,8 +879,8 @@ asmjit::x86::Gp emit_current_lua_upvalue(asmjit::x86::Compiler& cc, const asmjit
     Gp upvalue_count = cc.new_gp32();
     cc.movzx(upvalue_count,
              byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::LClosure, nupvalues))));
-    cc.cmp(upvalue_count, Imm(static_cast<int32_t>(upvalue_index + 1)));
-    cc.jb(fallback);
+    LuaX86Emitter(cc).branch_if_below(upvalue_count, static_cast<int32_t>(upvalue_index + 1),
+                                      fallback);
 
     const size_t upvalue_offset = offsetof(lua50::LClosure, upvals) +
                                   static_cast<size_t>(upvalue_index) * sizeof(lua50::UpVal*);
@@ -1097,7 +1038,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
             labels.push_back(cc.new_label());
 
         for (size_t pc = 0; pc < chunk.code.size(); ++pc) {
-            cc.bind(labels[pc]);
+            LuaX86Emitter(cc).bind(labels[pc]);
 
             const lua50::Instruction inst = chunk.code[pc];
             const lua50::OpCode      op   = lua50::get_opcode(inst);
@@ -1130,43 +1071,46 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     throw AsmJitCompileFailure{Error::kInvalidArgument};
                 }
 
-                Label fallback    = cc.new_label();
-                Label native_path = cc.new_label();
-                Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).if_else(
+                    // Emit the cold null-state fallback first and branch over it
+                    // to the hot native path. This preserves the original layout:
+                    // the common L != nullptr path has a taken conditional jump,
+                    // but no unconditional jump after the native code.
+                    [&](LuaX86Emitter& emitter, const Label& native_path) {
+                        emitter.branch_if_not_zero(L, native_path);
+                    },
+                    [&](LuaX86Emitter&) {
+                        InvokeNode* invoke = nullptr;
+                        POLYLUA_EMIT(
+                            emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, load_constant),
+                                              FuncSignature::build<void, void*, void*, int, int>(),
+                                              invoke, Imm(a), Imm(bx)));
+                    },
+                    [&](LuaX86Emitter&) {
+                        const x86::Gp base = emit_load_register_base(cc, L);
+                        constexpr int closure_value_offset =
+                            static_cast<int>(offsetof(lua50::TObject, value)) -
+                            static_cast<int>(sizeof(lua50::TObject));
+                        const x86::Gp closure = cc.new_gp_ptr();
+                        cc.mov(closure, x86::qword_ptr(base, closure_value_offset));
 
-                // Synthetic/null-state path first.
-                cc.bind(fallback);
-                InvokeNode* invoke = nullptr;
-                POLYLUA_EMIT(emit_runtime_call(
-                    cc, L, shim, ci, offsetof(RuntimeShim, load_constant),
-                    FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(a), Imm(bx)));
-                cc.jmp(done);
+                        constexpr int closure_proto_offset =
+                            static_cast<int>(offsetof(lua50::Closure, l)) +
+                            static_cast<int>(offsetof(lua50::LClosure, p));
+                        const x86::Gp proto = cc.new_gp_ptr();
+                        cc.mov(proto, x86::ptr(closure, closure_proto_offset));
 
-                // Native path: fetch Proto::k[Bx] and copy the TValue.
-                cc.bind(native_path);
-                const x86::Gp base = emit_load_register_base(cc, L);
-                constexpr int closure_value_offset =
-                    static_cast<int>(offsetof(lua50::TObject, value)) -
-                    static_cast<int>(sizeof(lua50::TObject));
-                const x86::Gp closure = cc.new_gp_ptr();
-                cc.mov(closure, x86::qword_ptr(base, closure_value_offset));
+                        const x86::Gp constants = cc.new_gp_ptr();
+                        cc.mov(constants,
+                               x86::ptr(proto, static_cast<int32_t>(offsetof(lua50::Proto, k))));
 
-                constexpr int closure_proto_offset = static_cast<int>(offsetof(lua50::Closure, l)) +
-                                                     static_cast<int>(offsetof(lua50::LClosure, p));
-                const x86::Gp proto                = cc.new_gp_ptr();
-                cc.mov(proto, x86::ptr(closure, closure_proto_offset));
+                        const x86::Gp source = cc.new_gp_ptr();
+                        cc.lea(source,
+                               x86::ptr(constants, bx * static_cast<int>(sizeof(lua50::TObject))));
 
-                const x86::Gp constants = cc.new_gp_ptr();
-                cc.mov(constants, x86::ptr(proto, static_cast<int32_t>(offsetof(lua50::Proto, k))));
-
-                const x86::Gp source = cc.new_gp_ptr();
-                cc.lea(source, x86::ptr(constants, bx * static_cast<int>(sizeof(lua50::TObject))));
-
-                const x86::Gp destination = emit_register_address_from_base(cc, base, a);
-                emit_copy_tvalue(cc, source, destination);
-
-                cc.bind(done);
+                        const x86::Gp destination = emit_register_address_from_base(cc, base, a);
+                        emit_copy_tvalue(cc, source, destination);
+                    });
                 break;
             }
 
@@ -1180,7 +1124,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     const size_t target = pc + 2;
                     if (target >= labels.size())
                         throw AsmJitCompileFailure{Error::kInvalidArgument};
-                    cc.jmp(labels[target]);
+                    LuaX86Emitter(cc).jump(labels[target]);
                 }
                 break;
             }
@@ -1223,19 +1167,19 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label native_path = cc.new_label();
                 Label done        = cc.new_label();
 
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
                 // Cold path: preserves number-string conversion behavior.
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 x86::Vec slow_source = cc.new_xmm_sd();
                 x86::Vec slow_result = cc.new_xmm_sd();
                 POLYLUA_EMIT(emit_load_register(cc, L, shim, ci, b, slow_source));
                 POLYLUA_EMIT(emit_unm(cc, slow_result, slow_source));
                 POLYLUA_EMIT(emit_store_register(cc, L, shim, ci, a, slow_result));
-                cc.jmp(done);
+                LuaX86Emitter(cc).jump(done);
 
                 // Hot path: one base load, one numeric guard, direct store.
-                cc.bind(native_path);
+                LuaX86Emitter(cc).bind(native_path);
                 const x86::Gp base           = emit_load_register_base(cc, L);
                 const x86::Gp source_address = emit_register_address_from_base(cc, base, b);
                 emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, source_address), LUA_TNUMBER,
@@ -1254,7 +1198,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                                         static_cast<int32_t>(offsetof(lua50::TObject, value))),
                          result);
 
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1270,32 +1214,32 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label done        = cc.new_label();
 
                 x86::Gp truth = cc.new_gp32();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
                 // Synthetic/null-state path is emitted first.
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, is_truthy),
                                                FuncSignature::build<int, void*, void*, int>(),
                                                invoke, Imm(b)));
                 invoke->set_ret(0, truth);
-                cc.xor_(truth, Imm(1));
+                LuaX86Emitter(cc).xor_(truth, 1);
 
                 invoke = nullptr;
                 POLYLUA_EMIT(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_boolean),
                                                FuncSignature::build<void, void*, void*, int, int>(),
                                                invoke, Imm(a), truth));
-                cc.jmp(done);
+                LuaX86Emitter(cc).jump(done);
 
                 // Normal Lua execution stays entirely native.
-                cc.bind(native_path);
+                LuaX86Emitter(cc).bind(native_path);
                 const x86::Gp base   = emit_load_register_base(cc, L);
                 const x86::Gp source = emit_register_address_from_base(cc, base, b);
                 emit_lua_truthiness(cc, source, truth, false_value, have_truth);
 
-                cc.bind(false_value);
-                cc.xor_(truth, truth);
-                cc.bind(have_truth);
+                LuaX86Emitter(cc).bind(false_value);
+                LuaX86Emitter(cc).xor_(truth, truth);
+                LuaX86Emitter(cc).bind(have_truth);
 
                 const x86::Gp destination = emit_register_address_from_base(cc, base, a);
                 cc.mov(x86::dword_ptr(destination,
@@ -1305,7 +1249,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     x86::dword_ptr(destination, static_cast<int32_t>(offsetof(lua50::TObject, tt))),
                     Imm(LUA_TBOOLEAN));
 
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1313,28 +1257,25 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 if (a < 0 || a > chunk.max_stack)
                     throw AsmJitCompileFailure{Error::kInvalidArgument};
 
-                Label fallback    = cc.new_label();
-                Label native_path = cc.new_label();
-                Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
-
-                cc.bind(fallback);
-                InvokeNode* fallback_invoke = nullptr;
-                POLYLUA_EMIT(emit_runtime_call(
-                    cc, L, shim, ci, offsetof(RuntimeShim, close_upvalues),
-                    FuncSignature::build<void, void*, void*, int>(), fallback_invoke, Imm(a)));
-                cc.jmp(done);
-
-                cc.bind(native_path);
-                const x86::Gp  level = emit_register_address(cc, L, a);
-                const uint64_t target =
-                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaF_close));
-                InvokeNode* invoke = nullptr;
-                cc.invoke(Out(invoke), target, FuncSignature::build<void, void*, void*>());
-                invoke->set_arg(0, L);
-                invoke->set_arg(1, level);
-
-                cc.bind(done);
+                LuaX86Emitter(cc).if_else(
+                    [&](LuaX86Emitter& emitter, const Label& native_path) {
+                        emitter.branch_if_not_zero(L, native_path);
+                    },
+                    [&](LuaX86Emitter&) {
+                        InvokeNode* invoke = nullptr;
+                        POLYLUA_EMIT(emit_runtime_call(
+                            cc, L, shim, ci, offsetof(RuntimeShim, close_upvalues),
+                            FuncSignature::build<void, void*, void*, int>(), invoke, Imm(a)));
+                    },
+                    [&](LuaX86Emitter&) {
+                        const x86::Gp  level = emit_register_address(cc, L, a);
+                        const uint64_t target =
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaF_close));
+                        InvokeNode* invoke = nullptr;
+                        cc.invoke(Out(invoke), target, FuncSignature::build<void, void*, void*>());
+                        invoke->set_arg(0, L);
+                        invoke->set_arg(1, level);
+                    });
                 break;
             }
 
@@ -1388,7 +1329,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label continue_loop = cc.new_label();
                 Label done          = cc.new_label();
 
-                emit_null_state_fallback(cc, L, fallback);
+                LuaX86Emitter(cc).branch_if_zero(L, fallback);
                 const x86::Gp base          = emit_load_register_base(cc, L);
                 const x86::Gp index_address = emit_register_address_from_base(cc, base, a);
                 const x86::Gp limit_address = emit_register_address_from_base(cc, base, a + 1);
@@ -1410,28 +1351,29 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 emit_load_tvalue_number(cc, limit_address, limit);
                 emit_load_tvalue_number(cc, step_address, step);
 
-                cc.addsd(index, step);
+                LuaX86Emitter(cc).addsd(index, step);
                 cc.xorpd(zero, zero);
-                cc.ucomisd(step, zero);
-                cc.ja(positive_step);
+                LuaX86Emitter(cc).compare_double(step, zero).branch_if_above(positive_step);
 
-                cc.ucomisd(index, limit);
-                cc.jae(continue_loop);
-                cc.jmp(done);
+                LuaX86Emitter(cc)
+                    .compare_double(index, limit)
+                    .branch_if_above_or_equal(continue_loop);
+                LuaX86Emitter(cc).jump(done);
 
-                cc.bind(positive_step);
-                cc.ucomisd(index, limit);
-                cc.jp(done);
-                cc.jbe(continue_loop);
-                cc.jmp(done);
+                LuaX86Emitter(cc).bind(positive_step);
+                LuaX86Emitter(cc)
+                    .compare_double(index, limit)
+                    .branch_if_unordered(done)
+                    .branch_if_below_or_equal(continue_loop);
+                LuaX86Emitter(cc).jump(done);
 
-                cc.bind(continue_loop);
+                LuaX86Emitter(cc).bind(continue_loop);
                 cc.movsd(x86::qword_ptr(index_address,
                                         static_cast<int32_t>(offsetof(lua50::TObject, value))),
                          index);
-                cc.jmp(labels[static_cast<size_t>(target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(target)]);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_pc_runtime_call(
                     cc, L, shim, ci, static_cast<int>(pc + 1), offsetof(RuntimeShim, for_loop),
@@ -1439,9 +1381,9 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
                 x86::Gp condition = cc.new_gp32();
                 invoke->set_ret(0, condition);
-                cc.test(condition, condition);
-                cc.jnz(labels[static_cast<size_t>(target)]);
-                cc.bind(done);
+                LuaX86Emitter(cc).branch_if_not_zero(condition,
+                                                     labels[static_cast<size_t>(target)]);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1456,20 +1398,22 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label fallback  = cc.new_label();
                 Label not_table = cc.new_label();
 
-                emit_null_state_fallback(cc, L, fallback);
+                LuaX86Emitter(cc).branch_if_zero(L, fallback);
 
                 const x86::Gp base            = emit_load_register_base(cc, L);
                 const x86::Gp iterator_object = emit_register_address_from_base(cc, base, a);
 
                 const x86::Gp iterator_type = emit_load_tvalue_type(cc, iterator_object);
-                cc.cmp(iterator_type, Imm(LUA_TTABLE));
-                cc.jne(not_table);
+                LuaX86Emitter(cc).branch_if_not_equal(iterator_type, LUA_TTABLE, not_table);
 
                 // Lua 5.0 copies the table to R(A+1) before loading global
                 // "next" into R(A).
+                const LuaStateMem lua(L);
+                LuaX86Emitter     emit(cc);
+
                 const x86::Gp global_object = cc.new_gp_ptr();
-                cc.lea(global_object,
-                       x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, _gt))));
+                emit.lea(global_object, lua._gt);
+
                 emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, global_object), LUA_TTABLE,
                                          fallback);
 
@@ -1493,20 +1437,20 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
                 const x86::Gp next_slot = emit_luaH_getstr(cc, global_table, next_string);
                 emit_copy_tvalue(cc, next_slot, iterator_object);
-                cc.jmp(labels[static_cast<size_t>(target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(target)]);
 
                 // Non-table iterator: Lua performs no copies and only jumps.
-                cc.bind(not_table);
-                cc.jmp(labels[static_cast<size_t>(target)]);
+                LuaX86Emitter(cc).bind(not_table);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(target)]);
 
                 // Synthetic state or an invalid global table uses the existing
                 // compatibility implementation.
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, tfor_prep),
                                                FuncSignature::build<int, void*, void*, int>(),
                                                invoke, Imm(a)));
-                cc.jmp(labels[static_cast<size_t>(target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(target)]);
                 break;
             }
 
@@ -1530,9 +1474,9 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
                 x86::Gp condition = cc.new_gp32();
                 invoke->set_ret(0, condition);
-                cc.test(condition, condition);
-                cc.jnz(labels[static_cast<size_t>(jump_target)]);
-                cc.jmp(labels[static_cast<size_t>(skip_target)]);
+                LuaX86Emitter(cc).branch_if_not_zero(condition,
+                                                     labels[static_cast<size_t>(jump_target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(skip_target)]);
                 ++pc;
                 break;
             }
@@ -1552,21 +1496,21 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label fallback    = cc.new_label();
                 Label native_path = cc.new_label();
                 Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_pc_runtime_call(
                     cc, L, shim, ci, static_cast<int>(pc + 1), offsetof(RuntimeShim, set_list),
                     FuncSignature::build<void, void*, void*, int, int, int>(), invoke, Imm(a),
                     Imm(bx), Imm(open_results ? 1 : 0)));
-                cc.jmp(done);
+                LuaX86Emitter(cc).jump(done);
 
-                cc.bind(native_path);
+                LuaX86Emitter(cc).bind(native_path);
                 emit_set_list_array_fast_path(cc, L, a, block_base, fixed_count, open_results,
-                                              fallback, true);
+                                              fallback);
 
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1581,16 +1525,16 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label fallback    = cc.new_label();
                 Label native_path = cc.new_label();
                 Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_pc_runtime_call(
                     cc, L, shim, ci, static_cast<int>(pc + 1), offsetof(RuntimeShim, get_global),
                     FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(a), Imm(bx)));
-                cc.jmp(done);
+                LuaX86Emitter(cc).jump(done);
 
-                cc.bind(native_path);
+                LuaX86Emitter(cc).bind(native_path);
                 const x86::Gp base               = emit_load_register_base(cc, L);
                 const x86::Gp closure            = emit_current_lua_closure_from_base(cc, base);
                 const x86::Gp environment_object = cc.new_gp_ptr();
@@ -1599,7 +1543,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, environment_object),
                                          LUA_TTABLE, fallback);
                 const x86::Gp environment = emit_load_tvalue_pointer(cc, environment_object);
-                emit_branch_if_zero(cc, environment, fallback);
+                LuaX86Emitter(cc).branch_if_zero(environment, fallback);
 
                 const x86::Gp key_object =
                     emit_proto_constant_address(cc, closure, static_cast<uint32_t>(bx));
@@ -1607,11 +1551,12 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                                          fallback);
                 const x86::Gp key  = emit_load_tvalue_pointer(cc, key_object);
                 const x86::Gp slot = emit_luaH_getstr(cc, environment, key);
-                emit_branch_if_equal(cc, emit_load_tvalue_type(cc, slot), LUA_TNIL, fallback);
+                LuaX86Emitter(cc).branch_if_equal(emit_load_tvalue_type(cc, slot), LUA_TNIL,
+                                                  fallback);
                 const x86::Gp destination = emit_register_address_from_base(cc, base, a);
                 emit_copy_tvalue(cc, slot, destination);
 
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1626,16 +1571,16 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label fallback    = cc.new_label();
                 Label native_path = cc.new_label();
                 Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_pc_runtime_call(
                     cc, L, shim, ci, static_cast<int>(pc + 1), offsetof(RuntimeShim, set_global),
                     FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(a), Imm(bx)));
-                cc.jmp(done);
+                LuaX86Emitter(cc).jump(done);
 
-                cc.bind(native_path);
+                LuaX86Emitter(cc).bind(native_path);
                 const x86::Gp base               = emit_load_register_base(cc, L);
                 const x86::Gp closure            = emit_current_lua_closure_from_base(cc, base);
                 const x86::Gp environment_object = cc.new_gp_ptr();
@@ -1644,7 +1589,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, environment_object),
                                          LUA_TTABLE, fallback);
                 const x86::Gp environment = emit_load_tvalue_pointer(cc, environment_object);
-                emit_branch_if_zero(cc, environment, fallback);
+                LuaX86Emitter(cc).branch_if_zero(environment, fallback);
 
                 const x86::Gp key_object =
                     emit_proto_constant_address(cc, closure, static_cast<uint32_t>(bx));
@@ -1652,7 +1597,8 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                                          fallback);
                 const x86::Gp key  = emit_load_tvalue_pointer(cc, key_object);
                 const x86::Gp slot = emit_luaH_getstr(cc, environment, key);
-                emit_branch_if_equal(cc, emit_load_tvalue_type(cc, slot), LUA_TNIL, fallback);
+                LuaX86Emitter(cc).branch_if_equal(emit_load_tvalue_type(cc, slot), LUA_TNIL,
+                                                  fallback);
 
                 const x86::Gp source = emit_register_address_from_base(cc, base, a);
                 // luaH_set clears the tag-method cache before writing an
@@ -1662,7 +1608,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     Imm(0));
                 emit_copy_tvalue(cc, source, slot);
 
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1708,43 +1654,40 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 }
                 const int array_size_hint = static_cast<int>(mantissa << shift);
 
-                Label fallback    = cc.new_label();
-                Label native_path = cc.new_label();
-                Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).if_else(
+                    [&](LuaX86Emitter& emitter, const Label& native_path) {
+                        emitter.branch_if_not_zero(L, native_path);
+                    },
+                    [&](LuaX86Emitter&) {
+                        InvokeNode* invoke = nullptr;
+                        POLYLUA_EMIT(emit_runtime_call(
+                            cc, L, shim, ci, offsetof(RuntimeShim, new_table),
+                            FuncSignature::build<void, void*, void*, int, int, int>(), invoke,
+                            Imm(a), Imm(array_size_hint), Imm(c)));
+                    },
+                    [&](LuaX86Emitter&) {
+                        const x86::Gp base        = emit_load_register_base(cc, L);
+                        const x86::Gp destination = emit_register_address_from_base(cc, base, a);
 
-                cc.bind(fallback);
-                InvokeNode* fallback_invoke = nullptr;
-                POLYLUA_EMIT(
-                    emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, new_table),
-                                      FuncSignature::build<void, void*, void*, int, int, int>(),
-                                      fallback_invoke, Imm(a), Imm(array_size_hint), Imm(c)));
-                cc.jmp(done);
+                        const uint64_t new_table_address =
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaH_new));
+                        InvokeNode* new_table_call = emit_direct_call(
+                            cc, new_table_address,
+                            FuncSignature::build<lua50::Table*, lua50::lua_State*, int, int>(), L,
+                            Imm(array_size_hint), Imm(c));
 
-                cc.bind(native_path);
-                const x86::Gp base        = emit_load_register_base(cc, L);
-                const x86::Gp destination = emit_register_address_from_base(cc, base, a);
+                        x86::Gp table = cc.new_gp_ptr();
+                        new_table_call->set_ret(0, table);
 
-                const uint64_t new_table_address =
-                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaH_new));
-                InvokeNode* new_table_call = emit_direct_call(
-                    cc, new_table_address,
-                    FuncSignature::build<lua50::Table*, lua50::lua_State*, int, int>(), L,
-                    Imm(array_size_hint), Imm(c));
-
-                x86::Gp table = cc.new_gp_ptr();
-                new_table_call->set_ret(0, table);
-
-                // Root the allocated table before luaC_checkGC can collect.
-                cc.mov(x86::qword_ptr(destination,
-                                      static_cast<int32_t>(offsetof(lua50::TObject, value))),
-                       table);
-                cc.mov(
-                    x86::dword_ptr(destination, static_cast<int32_t>(offsetof(lua50::TObject, tt))),
-                    Imm(LUA_TTABLE));
-                emit_lua_gc_check(cc, L);
-
-                cc.bind(done);
+                        // Root the allocated table before luaC_checkGC can collect.
+                        cc.mov(x86::qword_ptr(destination, static_cast<int32_t>(
+                                                               offsetof(lua50::TObject, value))),
+                               table);
+                        cc.mov(x86::dword_ptr(destination,
+                                              static_cast<int32_t>(offsetof(lua50::TObject, tt))),
+                               Imm(LUA_TTABLE));
+                        emit_lua_gc_check(cc, L);
+                    });
                 break;
             }
 
@@ -1764,18 +1707,18 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label fallback    = cc.new_label();
                 Label native_path = cc.new_label();
                 Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* fallback_invoke = nullptr;
                 POLYLUA_EMIT(emit_pc_runtime_call(
                     cc, L, shim, ci, static_cast<int>(pc + 1), offsetof(RuntimeShim, self),
                     FuncSignature::build<void, void*, void*, int, int, uint32_t, uint32_t>(),
                     fallback_invoke, Imm(a), Imm(b), Imm(static_cast<uint32_t>(key.kind)),
                     Imm(key.index)));
-                cc.jmp(done);
+                LuaX86Emitter(cc).jump(done);
 
-                cc.bind(native_path);
+                LuaX86Emitter(cc).bind(native_path);
                 const x86::Gp base         = emit_load_register_base(cc, L);
                 const x86::Gp table_object = emit_register_address_from_base(cc, base, b);
                 emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, table_object), LUA_TTABLE,
@@ -1790,20 +1733,21 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 // overwrite the key register, use the normal interpreter path.
                 if (key.kind == RuntimeOperandKind::Register &&
                     key.index == static_cast<uint32_t>(a + 1)) {
-                    cc.jmp(fallback);
+                    LuaX86Emitter(cc).jump(fallback);
                 } else {
                     const x86::Gp receiver = emit_register_address_from_base(cc, base, a + 1);
                     emit_copy_tvalue(cc, table_object, receiver);
 
                     const x86::Gp key_string = emit_load_tvalue_pointer(cc, key_object);
                     const x86::Gp slot       = emit_luaH_getstr(cc, table, key_string);
-                    emit_branch_if_equal(cc, emit_load_tvalue_type(cc, slot), LUA_TNIL, fallback);
+                    LuaX86Emitter(cc).branch_if_equal(emit_load_tvalue_type(cc, slot), LUA_TNIL,
+                                                      fallback);
 
                     const x86::Gp destination = emit_register_address_from_base(cc, base, a);
                     emit_copy_tvalue(cc, slot, destination);
                 }
 
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
                 break;
             }
 
@@ -1812,33 +1756,33 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     throw AsmJitCompileFailure{Error::kInvalidArgument};
                 }
 
-                Label fallback    = cc.new_label();
-                Label native_path = cc.new_label();
-                Label done        = cc.new_label();
-                emit_branch_if_not_zero(cc, L, native_path);
+                LuaX86Emitter(cc).if_else(
+                    [&](LuaX86Emitter& emitter, const Label& native_path) {
+                        emitter.branch_if_not_zero(L, native_path);
+                    },
+                    [&](LuaX86Emitter&) {
+                        InvokeNode* invoke = nullptr;
+                        POLYLUA_EMIT(emit_runtime_call(
+                            cc, L, shim, ci, offsetof(RuntimeShim, concat),
+                            FuncSignature::build<void, void*, void*, int, int, int>(), invoke,
+                            Imm(a), Imm(b), Imm(c)));
+                    },
+                    [&](LuaX86Emitter&) {
+                        const uint64_t concat_address =
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaV_concat));
+                        emit_direct_call(cc, concat_address,
+                                         FuncSignature::build<void, void*, int, int>(), L,
+                                         Imm(c - b + 1), Imm(c));
 
-                cc.bind(fallback);
-                InvokeNode* fallback_invoke = nullptr;
-                POLYLUA_EMIT(
-                    emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, concat),
-                                      FuncSignature::build<void, void*, void*, int, int, int>(),
-                                      fallback_invoke, Imm(a), Imm(b), Imm(c)));
-                cc.jmp(done);
-
-                cc.bind(native_path);
-                const uint64_t concat_address =
-                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::luaV_concat));
-                emit_direct_call(cc, concat_address, FuncSignature::build<void, void*, int, int>(),
-                                 L, Imm(c - b + 1), Imm(c));
-
-                // luaV_concat can call metamethods; reload L->base after it.
-                const x86::Gp new_base      = emit_load_register_base(cc, L);
-                const x86::Gp result_source = emit_register_address_from_base(cc, new_base, b);
-                const x86::Gp destination   = emit_register_address_from_base(cc, new_base, a);
-                emit_copy_tvalue(cc, result_source, destination);
-                emit_lua_gc_check(cc, L);
-
-                cc.bind(done);
+                        // luaV_concat can call metamethods; reload L->base after it.
+                        const x86::Gp new_base = emit_load_register_base(cc, L);
+                        const x86::Gp result_source =
+                            emit_register_address_from_base(cc, new_base, b);
+                        const x86::Gp destination =
+                            emit_register_address_from_base(cc, new_base, a);
+                        emit_copy_tvalue(cc, result_source, destination);
+                        emit_lua_gc_check(cc, L);
+                    });
                 break;
             }
 
@@ -1848,7 +1792,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 if (target < 0 || target > static_cast<int>(chunk.code.size()))
                     throw AsmJitCompileFailure{Error::kInvalidArgument};
 
-                cc.jmp(labels[static_cast<size_t>(target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(target)]);
                 break;
             }
 
@@ -1892,7 +1836,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     (rhs.kind == RuntimeOperandKind::Constant && !rhs_numeric_constant);
 
                 if (has_non_numeric_constant) {
-                    cc.jmp(fallback);
+                    LuaX86Emitter(cc).jump(fallback);
                 } else {
                     const bool lhs_register = lhs.kind == RuntimeOperandKind::Register;
                     const bool rhs_register = rhs.kind == RuntimeOperandKind::Register;
@@ -1903,7 +1847,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     x86::Gp rhs_type;
 
                     if (lhs_register || rhs_register) {
-                        emit_null_state_fallback(cc, L, fallback);
+                        LuaX86Emitter(cc).branch_if_zero(L, fallback);
                         const x86::Gp base = emit_load_register_base(cc, L);
 
                         if (lhs_register) {
@@ -1923,31 +1867,34 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                         Label non_string_lhs = cc.new_label();
                         Label equality_false = cc.new_label();
 
-                        emit_branch_if_not_equal(cc, lhs_type, LUA_TSTRING, non_string_lhs);
-                        emit_branch_if_not_equal(cc, rhs_type, LUA_TSTRING, equality_false);
+                        LuaX86Emitter(cc).branch_if_not_equal(lhs_type, LUA_TSTRING,
+                                                              non_string_lhs);
+                        LuaX86Emitter(cc).branch_if_not_equal(rhs_type, LUA_TSTRING,
+                                                              equality_false);
 
                         const x86::Gp lhs_string = emit_load_tvalue_pointer(cc, lhs_address);
                         const x86::Gp rhs_string = emit_load_tvalue_pointer(cc, rhs_address);
 
-                        emit_branch_if_not_equal(cc, lhs_string, rhs_string, equality_false);
+                        LuaX86Emitter(cc).branch_if_not_equal(lhs_string, rhs_string,
+                                                              equality_false);
 
                         cc.mov(comparison, Imm(1));
-                        cc.jmp(have_comparison);
+                        LuaX86Emitter(cc).jump(have_comparison);
 
-                        cc.bind(equality_false);
-                        cc.xor_(comparison, comparison);
-                        cc.jmp(have_comparison);
+                        LuaX86Emitter(cc).bind(equality_false);
+                        LuaX86Emitter(cc).xor_(comparison, comparison);
+                        LuaX86Emitter(cc).jump(have_comparison);
 
-                        cc.bind(non_string_lhs);
-                        cc.cmp(lhs_type, rhs_type);
-                        cc.jne(equality_false);
+                        LuaX86Emitter(cc).bind(non_string_lhs);
+                        LuaX86Emitter(cc).branch_if_not_equal(lhs_type, rhs_type, equality_false);
                         emit_require_tvalue_type(cc, lhs_type, LUA_TNUMBER, fallback);
                     }
 
                     if ((op == lua50::OP_LT || op == lua50::OP_LE) && lhs_register &&
                         rhs_register) {
                         Label non_string_lhs = cc.new_label();
-                        emit_branch_if_not_equal(cc, lhs_type, LUA_TSTRING, non_string_lhs);
+                        LuaX86Emitter(cc).branch_if_not_equal(lhs_type, LUA_TSTRING,
+                                                              non_string_lhs);
                         emit_require_tvalue_type(cc, rhs_type, LUA_TSTRING, fallback);
 
                         const x86::Gp lhs_string = emit_load_tvalue_pointer(cc, lhs_address);
@@ -1956,7 +1903,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                         emit_string_order_comparison(cc, lhs_string, rhs_string, op, comparison,
                                                      have_comparison);
 
-                        cc.bind(non_string_lhs);
+                        LuaX86Emitter(cc).bind(non_string_lhs);
                         emit_require_tvalue_type(cc, lhs_type, LUA_TNUMBER, fallback);
                         emit_require_tvalue_type(cc, rhs_type, LUA_TNUMBER, fallback);
                     }
@@ -1989,7 +1936,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                                             have_comparison);
                 }
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_pc_runtime_call(
                     cc, L, shim, ci, static_cast<int>(pc + 1), offsetof(RuntimeShim, compare),
@@ -2000,10 +1947,10 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                     Imm(static_cast<uint32_t>(rhs.kind)), Imm(rhs.index)));
                 invoke->set_ret(0, comparison);
 
-                cc.bind(have_comparison);
-                cc.cmp(comparison, Imm(a));
-                cc.jne(labels[static_cast<size_t>(skip_target)]);
-                cc.jmp(labels[static_cast<size_t>(jump_target)]);
+                LuaX86Emitter(cc).bind(have_comparison);
+                LuaX86Emitter(cc).branch_if_not_equal(comparison, a,
+                                                      labels[static_cast<size_t>(skip_target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(jump_target)]);
                 ++pc;
                 break;
             }
@@ -2027,35 +1974,35 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
                 Label have_truth  = cc.new_label();
 
                 x86::Gp truth = cc.new_gp32();
-                emit_null_state_fallback(cc, L, fallback);
+                LuaX86Emitter(cc).branch_if_zero(L, fallback);
 
                 const x86::Gp base   = emit_load_register_base(cc, L);
                 const x86::Gp source = emit_register_address_from_base(cc, base, b);
 
                 emit_lua_truthiness(cc, source, truth, false_value, have_truth);
 
-                cc.bind(false_value);
-                cc.xor_(truth, truth);
-                cc.bind(have_truth);
+                LuaX86Emitter(cc).bind(false_value);
+                LuaX86Emitter(cc).xor_(truth, truth);
+                LuaX86Emitter(cc).bind(have_truth);
 
-                cc.cmp(truth, Imm(c));
-                cc.jne(labels[static_cast<size_t>(skip_target)]);
+                LuaX86Emitter(cc).branch_if_not_equal(truth, c,
+                                                      labels[static_cast<size_t>(skip_target)]);
 
                 const x86::Gp destination = emit_register_address_from_base(cc, base, a);
                 emit_copy_tvalue(cc, source, destination);
-                cc.jmp(labels[static_cast<size_t>(jump_target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(jump_target)]);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, is_truthy),
                                                FuncSignature::build<int, void*, void*, int>(),
                                                invoke, Imm(b)));
                 invoke->set_ret(0, truth);
 
-                cc.cmp(truth, Imm(c));
-                cc.jne(labels[static_cast<size_t>(skip_target)]);
+                LuaX86Emitter(cc).branch_if_not_equal(truth, c,
+                                                      labels[static_cast<size_t>(skip_target)]);
                 POLYLUA_EMIT(emit_move(cc, L, shim, ci, a, b));
-                cc.jmp(labels[static_cast<size_t>(jump_target)]);
+                LuaX86Emitter(cc).jump(labels[static_cast<size_t>(jump_target)]);
 
                 ++pc;
                 break;
@@ -2087,17 +2034,17 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
                 Label fallback = cc.new_label();
                 Label done     = cc.new_label();
-                emit_null_state_fallback(cc, L, fallback);
+                LuaX86Emitter(cc).branch_if_zero(L, fallback);
 
                 emit_create_closure_fast_path(cc, L, chunk, pc, a, bx, nups, fallback, done);
 
-                cc.bind(fallback);
+                LuaX86Emitter(cc).bind(fallback);
                 InvokeNode* invoke = nullptr;
                 POLYLUA_EMIT(
                     emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, create_closure),
                                       FuncSignature::build<void, void*, void*, int, int, int>(),
                                       invoke, Imm(a), Imm(bx), Imm(static_cast<int>(pc))));
-                cc.bind(done);
+                LuaX86Emitter(cc).bind(done);
 
                 pc += nups;
                 break;
@@ -2111,7 +2058,7 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
             }
         }
 
-        cc.bind(labels[chunk.code.size()]);
+        LuaX86Emitter(cc).bind(labels[chunk.code.size()]);
         cc.xor_(x86::eax, x86::eax);
         cc.ret();
         cc.end_func();
@@ -2195,22 +2142,22 @@ asmjit::Error Lua50X64Translator::emit_move(asmjit::x86::Compiler& cc, const asm
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, move),
                                               FuncSignature::build<void, void*, void*, int, int>(),
                                               invoke, Imm(dst), Imm(src)));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     const x86::Gp base        = emit_load_register_base(cc, L);
     const x86::Gp source      = emit_register_address_from_base(cc, base, src);
     const x86::Gp destination = emit_register_address_from_base(cc, base, dst);
     emit_copy_tvalue(cc, source, destination);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2229,16 +2176,16 @@ asmjit::Error Lua50X64Translator::emit_load_bool(asmjit::x86::Compiler& cc,
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_boolean),
                                               FuncSignature::build<void, void*, void*, int, int>(),
                                               invoke, Imm(dst), Imm(value)));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     const x86::Gp base        = emit_load_register_base(cc, L);
     const x86::Gp destination = emit_register_address_from_base(cc, base, dst);
     cc.mov(x86::dword_ptr(destination, static_cast<int32_t>(offsetof(lua50::TObject, value))),
@@ -2246,7 +2193,7 @@ asmjit::Error Lua50X64Translator::emit_load_bool(asmjit::x86::Compiler& cc,
     cc.mov(x86::dword_ptr(destination, static_cast<int32_t>(offsetof(lua50::TObject, tt))),
            Imm(LUA_TBOOLEAN));
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2267,16 +2214,16 @@ asmjit::Error Lua50X64Translator::emit_load_nil(asmjit::x86::Compiler& cc, const
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, set_nil_range),
                                               FuncSignature::build<void, void*, void*, int, int>(),
                                               invoke, Imm(first), Imm(last)));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     const x86::Gp base = emit_load_register_base(cc, L);
     for (int reg = first; reg <= last; ++reg) {
         const int offset = reg * static_cast<int>(sizeof(lua50::TObject)) +
@@ -2284,7 +2231,7 @@ asmjit::Error Lua50X64Translator::emit_load_nil(asmjit::x86::Compiler& cc, const
         cc.mov(x86::dword_ptr(base, offset), Imm(LUA_TNIL));
     }
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2324,16 +2271,16 @@ Lua50X64Translator::emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmj
     auto emit_operation = [&](const x86::Vec& lhs, const x86::Vec& rhs) -> Error {
         switch (op) {
         case lua50::OP_ADD:
-            cc.addsd(lhs, rhs);
+            LuaX86Emitter(cc).addsd(lhs, rhs);
             return Error::kOk;
         case lua50::OP_SUB:
-            cc.subsd(lhs, rhs);
+            LuaX86Emitter(cc).subsd(lhs, rhs);
             return Error::kOk;
         case lua50::OP_MUL:
-            cc.mulsd(lhs, rhs);
+            LuaX86Emitter(cc).mulsd(lhs, rhs);
             return Error::kOk;
         case lua50::OP_DIV:
-            cc.divsd(lhs, rhs);
+            LuaX86Emitter(cc).divsd(lhs, rhs);
             return Error::kOk;
         case lua50::OP_POW:
             return emit_pow(cc, lhs, lhs, rhs);
@@ -2351,8 +2298,8 @@ Lua50X64Translator::emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmj
         Label done        = cc.new_label();
 
         // The uncommon conversion path is laid out before the native path.
-        emit_branch_if_not_zero(cc, L, native_path);
-        cc.bind(slow_path);
+        LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
+        LuaX86Emitter(cc).bind(slow_path);
 
         x86::Vec slow_lhs = cc.new_xmm_sd();
         x86::Vec slow_rhs = cc.new_xmm_sd();
@@ -2374,10 +2321,10 @@ Lua50X64Translator::emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmj
         POLYLUA_RETURN_IF_ERROR(emit_slow_operand(rhs_decoded, slow_rhs));
         POLYLUA_RETURN_IF_ERROR(emit_operation(slow_lhs, slow_rhs));
         POLYLUA_RETURN_IF_ERROR(emit_store_register(cc, L, shim, ci, dst_reg, slow_lhs));
-        cc.jmp(done);
+        LuaX86Emitter(cc).jump(done);
 
         // Hot path: one base load, numeric guards, one direct result store.
-        cc.bind(native_path);
+        LuaX86Emitter(cc).bind(native_path);
         const x86::Gp base = emit_load_register_base(cc, L);
         x86::Vec      lhs  = cc.new_xmm_sd();
         x86::Vec      rhs  = cc.new_xmm_sd();
@@ -2409,7 +2356,7 @@ Lua50X64Translator::emit_binary_arithmetic(asmjit::x86::Compiler& cc, const asmj
         cc.movsd(x86::qword_ptr(destination, static_cast<int32_t>(offsetof(lua50::TObject, value))),
                  lhs);
 
-        cc.bind(done);
+        LuaX86Emitter(cc).bind(done);
         return Error::kOk;
     }
 
@@ -2434,22 +2381,22 @@ asmjit::Error Lua50X64Translator::emit_load_register(asmjit::x86::Compiler& cc,
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, get_num),
                                               FuncSignature::build<double, void*, void*, int>(),
                                               invoke, Imm(reg)));
     invoke->set_ret(0, dst);
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     const x86::Gp address = emit_register_address(cc, L, reg);
     emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, address), LUA_TNUMBER, fallback);
     emit_load_tvalue_number(cc, address, dst);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2465,22 +2412,22 @@ asmjit::Error Lua50X64Translator::emit_store_register(asmjit::x86::Compiler& cc,
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_runtime_call(
         cc, L, shim, ci, offsetof(RuntimeShim, set_num),
         FuncSignature::build<void, void*, void*, int, double>(), invoke, Imm(reg), src));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     const x86::Gp address = emit_register_address(cc, L, reg);
     cc.mov(x86::dword_ptr(address, static_cast<int32_t>(offsetof(lua50::TObject, tt))),
            Imm(LUA_TNUMBER));
     cc.movsd(x86::qword_ptr(address, static_cast<int32_t>(offsetof(lua50::TObject, value))), src);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2502,7 +2449,7 @@ asmjit::Error Lua50X64Translator::emit_add(asmjit::x86::Compiler& cc, const asmj
                                            const asmjit::x86::Vec& lhs, const asmjit::x86::Vec& rhs)
 {
     cc.movsd(dst, lhs);
-    cc.addsd(dst, rhs);
+    LuaX86Emitter(cc).addsd(dst, rhs);
     return asmjit::Error::kOk;
 }
 
@@ -2510,7 +2457,7 @@ asmjit::Error Lua50X64Translator::emit_sub(asmjit::x86::Compiler& cc, const asmj
                                            const asmjit::x86::Vec& lhs, const asmjit::x86::Vec& rhs)
 {
     cc.movsd(dst, lhs);
-    cc.subsd(dst, rhs);
+    LuaX86Emitter(cc).subsd(dst, rhs);
     return asmjit::Error::kOk;
 }
 
@@ -2518,7 +2465,7 @@ asmjit::Error Lua50X64Translator::emit_mul(asmjit::x86::Compiler& cc, const asmj
                                            const asmjit::x86::Vec& lhs, const asmjit::x86::Vec& rhs)
 {
     cc.movsd(dst, lhs);
-    cc.mulsd(dst, rhs);
+    LuaX86Emitter(cc).mulsd(dst, rhs);
     return asmjit::Error::kOk;
 }
 
@@ -2526,7 +2473,7 @@ asmjit::Error Lua50X64Translator::emit_div(asmjit::x86::Compiler& cc, const asmj
                                            const asmjit::x86::Vec& lhs, const asmjit::x86::Vec& rhs)
 {
     cc.movsd(dst, lhs);
-    cc.divsd(dst, rhs);
+    LuaX86Emitter(cc).divsd(dst, rhs);
     return asmjit::Error::kOk;
 }
 
@@ -2586,6 +2533,9 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
 {
     using namespace asmjit;
 
+    LuaX86Emitter     emit(cc);
+    const LuaStateMem lua(L);
+
     Label fallback = cc.new_label();
     Label done     = cc.new_label();
 
@@ -2597,23 +2547,20 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
         Label yielded          = cc.new_label();
         Label finish_with_hook = cc.new_label();
 
-        emit_null_state_fallback(cc, L, fallback);
+        emit.branch_if_zero(L, fallback);
 
         x86::Gp hookmask = cc.new_gp32();
-        cc.movzx(hookmask,
-                 x86::byte_ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, hookmask))));
-        emit_branch_if_not_zero(cc, hookmask, fallback);
+        emit.movzx(hookmask, lua.hookmask).branch_if_not_zero(hookmask, fallback);
 
         // The fast path never reallocates the CallInfo array.
         x86::Gp current_ci = cc.new_gp_ptr();
         x86::Gp next_ci    = cc.new_gp_ptr();
         x86::Gp end_ci     = cc.new_gp_ptr();
 
-        cc.mov(current_ci, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))));
-        cc.lea(next_ci, x86::ptr(current_ci, static_cast<int32_t>(sizeof(lua50::CallInfo))));
-        cc.mov(end_ci, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, end_ci))));
-        cc.cmp(next_ci, end_ci);
-        cc.je(fallback);
+        emit.mov(current_ci, lua.ci)
+            .lea(next_ci, x86::ptr(current_ci, static_cast<int32_t>(sizeof(lua50::CallInfo))))
+            .mov(end_ci, lua.end_ci)
+            .branch_if_equal(next_ci, end_ci, fallback);
 
         const x86::Gp function_address = emit_register_address(cc, L, base);
         emit_require_tvalue_type(cc, emit_load_tvalue_type(cc, function_address), LUA_TFUNCTION,
@@ -2622,14 +2569,13 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
         const x86::Gp closure = emit_load_tvalue_pointer(cc, function_address);
 
         x86::Gp is_c = cc.new_gp32();
-        cc.movzx(is_c,
-                 x86::byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::CClosure, isC))));
-        cc.test(is_c, is_c);
-        cc.jz(fallback);
+        emit.movzx(is_c,
+                   x86::byte_ptr(closure, static_cast<int32_t>(offsetof(lua50::CClosure, isC))))
+            .branch_if_zero(is_c, fallback);
 
         x86::Gp c_function = cc.new_gp_ptr();
-        cc.mov(c_function,
-               x86::qword_ptr(closure, static_cast<int32_t>(offsetof(lua50::CClosure, f))));
+        emit.mov(c_function,
+                 x86::qword_ptr(closure, static_cast<int32_t>(offsetof(lua50::CClosure, f))));
 
         // B == 0 means the previous instruction established L->top.
         if (b != 0) {
@@ -2638,9 +2584,9 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
                 return Error::kInvalidArgument;
 
             x86::Gp argument_top = cc.new_gp_ptr();
-            cc.lea(argument_top, x86::ptr(function_address, static_cast<int32_t>(top_offset)));
-            cc.mov(x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, top))),
-                   argument_top);
+
+            emit.lea(argument_top, x86::ptr(function_address, static_cast<int32_t>(top_offset)))
+                .mov(lua.top, argument_top);
         }
 
         // Save the caller's next bytecode instruction for resume/return.
@@ -2654,43 +2600,41 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
         x86::Gp code           = cc.new_gp_ptr();
         x86::Gp saved_pc       = cc.new_gp_ptr();
 
-        cc.mov(register_base, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, base))));
-
-        const int closure_value_offset = -static_cast<int>(sizeof(lua50::TObject)) +
-                                         static_cast<int>(offsetof(lua50::TObject, value));
-
-        cc.mov(parent_closure, x86::qword_ptr(register_base, closure_value_offset));
+        constexpr int closure_value_offset = -static_cast<int>(sizeof(lua50::TObject)) +
+                                             static_cast<int>(offsetof(lua50::TObject, value));
 
         constexpr int closure_proto_offset = static_cast<int>(offsetof(lua50::Closure, l)) +
                                              static_cast<int>(offsetof(lua50::LClosure, p));
 
-        cc.mov(parent_proto, x86::ptr(parent_closure, closure_proto_offset));
-        cc.mov(code, x86::ptr(parent_proto, static_cast<int32_t>(offsetof(lua50::Proto, code))));
-        cc.lea(saved_pc, x86::ptr(code, static_cast<int32_t>(pc_byte_offset)));
+        const LuaCallInfoMem current_call_info(current_ci);
 
-        cc.mov(current_ci, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))));
-        cc.mov(x86::qword_ptr(current_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, u))),
-               saved_pc);
+        emit.mov(register_base, lua.base)
+            .mov(parent_closure, x86::qword_ptr(register_base, closure_value_offset))
+            .mov(parent_proto, x86::ptr(parent_closure, closure_proto_offset))
+            .mov(code, x86::ptr(parent_proto, static_cast<int32_t>(offsetof(lua50::Proto, code))))
+            .lea(saved_pc, x86::ptr(code, static_cast<int32_t>(pc_byte_offset)))
+            .mov(current_ci, lua.ci).mov(current_call_info.savedpc, saved_pc);
 
         // luaD_checkstack can move the Lua stack, so retain R(A) as an offset.
         x86::Gp stack_base      = cc.new_gp_ptr();
         x86::Gp function_offset = cc.new_gp_ptr();
 
-        cc.mov(stack_base, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, stack))));
-        cc.mov(function_offset, function_address);
-        cc.sub(function_offset, stack_base);
+        emit.mov(stack_base, lua.stack)
+            .mov(function_offset, function_address)
+            .sub(function_offset, stack_base);
 
         InvokeNode*    checkstack_invoke = nullptr;
         const uint64_t checkstack_target =
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&lua50::jit_checkstack));
+
         cc.invoke(Out(checkstack_invoke), checkstack_target,
                   FuncSignature::build<void, void*, int>());
         checkstack_invoke->set_arg(0, L);
         checkstack_invoke->set_arg(1, Imm(LUA_MINSTACK));
 
-        cc.mov(stack_base, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, stack))));
-        cc.mov(function_address, stack_base);
-        cc.add(function_address, function_offset);
+        emit.mov(stack_base, lua.stack)
+            .mov(function_address, stack_base)
+            .add(function_address, function_offset);
 
         // Create the callee's C CallInfo frame.
         x86::Gp callee_ci   = cc.new_gp_ptr();
@@ -2698,23 +2642,21 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
         x86::Gp current_top = cc.new_gp_ptr();
         x86::Gp callee_top  = cc.new_gp_ptr();
 
-        cc.mov(current_ci, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))));
-        cc.lea(callee_ci, x86::ptr(current_ci, static_cast<int32_t>(sizeof(lua50::CallInfo))));
-        cc.mov(x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))), callee_ci);
+        emit.mov(current_ci, lua.ci)
+            .lea(callee_ci, x86::ptr(current_ci, static_cast<int32_t>(sizeof(lua50::CallInfo))));
 
-        cc.lea(callee_base,
-               x86::ptr(function_address, static_cast<int32_t>(sizeof(lua50::TObject))));
-        cc.mov(x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, base))), callee_base);
-        cc.mov(x86::ptr(callee_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, base))),
-               callee_base);
+        const LuaCallInfoMem callee_call_info(callee_ci);
 
-        cc.mov(current_top, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, top))));
-        cc.lea(callee_top,
-               x86::ptr(current_top, static_cast<int32_t>(LUA_MINSTACK * sizeof(lua50::TObject))));
-        cc.mov(x86::ptr(callee_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, top))),
-               callee_top);
-        cc.mov(x86::dword_ptr(callee_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, state))),
-               Imm(CI_C));
+        emit.mov(lua.ci, callee_ci)
+            .lea(callee_base,
+                 x86::ptr(function_address, static_cast<int32_t>(sizeof(lua50::TObject))))
+            .mov(lua.base, callee_base)
+            .mov(callee_call_info.base, callee_base)
+            .mov(current_top, lua.top)
+            .lea(callee_top,
+                 x86::ptr(current_top, static_cast<int32_t>(LUA_MINSTACK * sizeof(lua50::TObject))))
+            .mov(callee_call_info.top, callee_top)
+            .mov(callee_call_info.state, Imm(CI_C));
 
         // Invoke CClosure::f directly.
         InvokeNode* c_call_invoke = nullptr;
@@ -2725,15 +2667,12 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
         c_call_invoke->set_ret(0, nresults);
 
         // Negative result count is the Lua 5.0 C-function yield convention.
-        cc.test(nresults, nresults);
-        cc.js(yielded);
+        emit.branch_if_negative(nresults, yielded);
 
         // A C function may install a return hook while running.
-        cc.movzx(hookmask,
-                 x86::byte_ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, hookmask))));
-        cc.and_(hookmask, Imm(LUA_MASKRET));
-        cc.test(hookmask, hookmask);
-        cc.jnz(finish_with_hook);
+        emit.movzx(hookmask, lua.hookmask)
+            .and_(hookmask, LUA_MASKRET)
+            .branch_if_not_zero(hookmask, finish_with_hook);
 
         // Complete the zero-result C call without luaD_poscall().
         x86::Gp completed_ci = cc.new_gp_ptr();
@@ -2741,51 +2680,50 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
         x86::Gp caller_base  = cc.new_gp_ptr();
         x86::Gp caller_top   = cc.new_gp_ptr();
 
-        cc.mov(completed_ci, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))));
-        cc.lea(caller_ci, x86::ptr(completed_ci, -static_cast<int32_t>(sizeof(lua50::CallInfo))));
-        cc.mov(x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))), caller_ci);
+        emit.mov(completed_ci, lua.ci)
+            .lea(caller_ci, x86::ptr(completed_ci, -static_cast<int32_t>(sizeof(lua50::CallInfo))));
 
-        cc.mov(caller_base,
-               x86::ptr(caller_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, base))));
-        cc.mov(x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, base))), caller_base);
+        const LuaCallInfoMem caller_call_info(caller_ci);
 
-        cc.mov(caller_top,
-               x86::ptr(caller_ci, static_cast<int32_t>(offsetof(lua50::CallInfo, top))));
-        cc.mov(x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, top))), caller_top);
-        cc.jmp(done);
+        emit.mov(lua.ci, caller_ci)
+            .mov(caller_base, caller_call_info.base)
+            .mov(lua.base, caller_base)
+            .mov(caller_top, caller_call_info.top)
+            .mov(lua.top, caller_top)
+            .jump(done)
+            .bind(finish_with_hook);
 
         // Preserve the full Lua return-hook path when required.
-        cc.bind(finish_with_hook);
         InvokeNode*    hook_completion = nullptr;
         const uint64_t hook_completion_target =
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&finish_c_call_with_return_hook));
+
         cc.invoke(Out(hook_completion), hook_completion_target,
                   FuncSignature::build<void, void*, int>());
         hook_completion->set_arg(0, L);
         hook_completion->set_arg(1, nresults);
-        cc.jmp(done);
+
+        emit.jump(done).bind(yielded);
 
         // Leave the C frame active for the resumption path.
-        cc.bind(yielded);
         x86::Gp yielding_ci     = cc.new_gp_ptr();
         x86::Gp yielding_caller = cc.new_gp_ptr();
 
-        cc.mov(yielding_ci, x86::ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, ci))));
-        cc.lea(yielding_caller,
-               x86::ptr(yielding_ci, -static_cast<int32_t>(sizeof(lua50::CallInfo))));
-        cc.mov(
-            x86::dword_ptr(yielding_caller, static_cast<int32_t>(offsetof(lua50::CallInfo, state))),
-            Imm(CI_SAVEDPC));
-        cc.xor_(x86::eax, x86::eax);
-        cc.ret();
+        emit.mov(yielding_ci, lua.ci)
+            .lea(yielding_caller,
+                 x86::ptr(yielding_ci, -static_cast<int32_t>(sizeof(lua50::CallInfo))));
+
+        const LuaCallInfoMem yielding_call_info(yielding_caller);
+
+        emit.mov(yielding_call_info.state, Imm(CI_SAVEDPC)).xor_(x86::eax, x86::eax).ret();
     }
 
 #endif
 
     // Generic interpreter-equivalent callback path.
-    cc.bind(fallback);
-    InvokeNode* invoke = nullptr;
+    emit.bind(fallback);
 
+    InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(
         emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, call),
                           FuncSignature::build<int, void*, void*, int, int, int, int>(), invoke,
@@ -2793,13 +2731,9 @@ asmjit::Error Lua50X64Translator::emit_call_instruction(asmjit::x86::Compiler& c
 
     x86::Gp status = cc.new_gp32();
     invoke->set_ret(0, status);
-    cc.test(status, status);
-    cc.jz(done);
 
-    cc.xor_(x86::eax, x86::eax);
-    cc.ret();
+    emit.branch_if_zero(status, done).xor_(x86::eax, x86::eax).ret().bind(done);
 
-    cc.bind(done);
     return Error::kOk;
 }
 
@@ -2821,44 +2755,44 @@ asmjit::Error Lua50X64Translator::emit_get_table(asmjit::x86::Compiler& cc,
     Label array_path = cc.new_label();
     Label done       = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, array_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, array_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_pc_runtime_call(
         cc, L, shim, ci, next_pc, offsetof(RuntimeShim, get_table),
         FuncSignature::build<void, void*, void*, int, int, uint32_t, uint32_t>(), invoke, Imm(dst),
         Imm(table_reg), Imm(static_cast<uint32_t>(key_kind)), Imm(key_index)));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
     // Non-array keys can still hit an existing hash slot without invoking
     // __index. This path is colder than the array path.
-    cc.bind(raw_lookup);
+    LuaX86Emitter(cc).bind(raw_lookup);
     x86::Gp raw_table;
     x86::Gp slot;
     x86::Gp raw_base;
     emit_table_raw_lookup(cc, L, table_reg, key_kind, key_index, fallback, raw_table, slot,
-                          raw_base, nullptr, true);
+                          raw_base);
 
-    emit_branch_if_equal(cc, emit_load_tvalue_type(cc, slot), LUA_TNIL, fallback);
+    LuaX86Emitter(cc).branch_if_equal(emit_load_tvalue_type(cc, slot), LUA_TNIL, fallback);
 
     const x86::Gp raw_destination = emit_register_address_from_base(cc, raw_base, dst);
     emit_copy_tvalue(cc, slot, raw_destination);
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(array_path);
+    LuaX86Emitter(cc).bind(array_path);
     x86::Gp table;
     x86::Gp element;
     x86::Gp base;
     emit_array_element_address(cc, L, table_reg, key_kind, key_index, raw_lookup, table, element,
-                               &base, nullptr, true);
+                               &base);
 
-    emit_branch_if_equal(cc, emit_load_tvalue_type(cc, element), LUA_TNIL, fallback);
+    LuaX86Emitter(cc).branch_if_equal(emit_load_tvalue_type(cc, element), LUA_TNIL, fallback);
 
     const x86::Gp destination = emit_register_address_from_base(cc, base, dst);
     emit_copy_tvalue(cc, element, destination);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2876,18 +2810,18 @@ Lua50X64Translator::emit_set_table(asmjit::x86::Compiler& cc, const asmjit::x86:
 
     // Put the callback path first. The common non-null Lua-state path jumps
     // over it, executes the array fast path, and falls straight into done.
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(emit_pc_runtime_call(
         cc, L, shim, ci, next_pc, offsetof(RuntimeShim, set_table),
         FuncSignature::build<void, void*, void*, int, uint32_t, uint32_t, uint32_t, uint32_t>(),
         invoke, Imm(table_reg), Imm(static_cast<uint32_t>(key_kind)), Imm(key_index),
         Imm(static_cast<uint32_t>(value_kind)), Imm(value_index)));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
 
     // Keep SETTABLE's common array path compact. Out-of-array keys go
     // directly to luaV_settable instead of paying for a speculative luaH_get
@@ -2898,25 +2832,24 @@ Lua50X64Translator::emit_set_table(asmjit::x86::Compiler& cc, const asmjit::x86:
     x86::Gp element;
     x86::Gp base;
     emit_array_element_address(cc, L, table_reg, key_kind, key_index, fallback, table, element,
-                               &base, nullptr, true);
+                               &base);
 
     const x86::Gp element_type = emit_load_tvalue_type(cc, element);
     Label         array_store  = cc.new_label();
-    cc.cmp(element_type, Imm(LUA_TNIL));
-    cc.jne(array_store);
+    LuaX86Emitter(cc).branch_if_not_equal(element_type, LUA_TNIL, array_store);
 
     // A nil slot may invoke __newindex. Only bypass Lua when the metatable's
     // cached absence bit proves that no such metamethod exists.
     emit_require_cached_no_newindex(cc, table, fallback);
 
-    cc.bind(array_store);
+    LuaX86Emitter(cc).bind(array_store);
     const x86::Gp source = emit_rk_object_address(cc, base, value_kind, value_index, fallback);
 
     // Match luaH_set(): invalidate the tag-method cache before overwriting.
     cc.mov(x86::byte_ptr(table, static_cast<int32_t>(offsetof(lua50::Table, flags))), Imm(0));
     emit_copy_tvalue(cc, source, element);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2936,17 +2869,17 @@ asmjit::Error Lua50X64Translator::emit_get_upvalue(asmjit::x86::Compiler& cc,
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(
         emit_pc_runtime_call(cc, L, shim, ci, next_pc, offsetof(RuntimeShim, get_upvalue),
                              FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(dst),
                              Imm(static_cast<int>(upvalue_index))));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     x86::Gp       base;
     const x86::Gp upvalue = emit_current_lua_upvalue(cc, L, upvalue_index, fallback, base);
 
@@ -2956,7 +2889,7 @@ asmjit::Error Lua50X64Translator::emit_get_upvalue(asmjit::x86::Compiler& cc,
     const x86::Gp destination = emit_register_address_from_base(cc, base, dst);
     emit_copy_tvalue(cc, source, destination);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
@@ -2972,17 +2905,17 @@ asmjit::Error Lua50X64Translator::emit_set_upvalue(asmjit::x86::Compiler& cc,
     Label native_path = cc.new_label();
     Label done        = cc.new_label();
 
-    emit_branch_if_not_zero(cc, L, native_path);
+    LuaX86Emitter(cc).branch_if_not_zero(L, native_path);
 
-    cc.bind(fallback);
+    LuaX86Emitter(cc).bind(fallback);
     InvokeNode* invoke = nullptr;
     POLYLUA_RETURN_IF_ERROR(
         emit_pc_runtime_call(cc, L, shim, ci, next_pc, offsetof(RuntimeShim, set_upvalue),
                              FuncSignature::build<void, void*, void*, int, int>(), invoke, Imm(src),
                              Imm(static_cast<int>(upvalue_index))));
-    cc.jmp(done);
+    LuaX86Emitter(cc).jump(done);
 
-    cc.bind(native_path);
+    LuaX86Emitter(cc).bind(native_path);
     x86::Gp       base;
     const x86::Gp upvalue = emit_current_lua_upvalue(cc, L, upvalue_index, fallback, base);
 
@@ -2992,7 +2925,7 @@ asmjit::Error Lua50X64Translator::emit_set_upvalue(asmjit::x86::Compiler& cc,
     const x86::Gp source = emit_register_address_from_base(cc, base, src);
     emit_copy_tvalue(cc, source, destination);
 
-    cc.bind(done);
+    LuaX86Emitter(cc).bind(done);
     return Error::kOk;
 }
 
