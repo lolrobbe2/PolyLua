@@ -9,6 +9,7 @@ polylua run <script.lua> [--target ID] [--jit | --interpreter | --jit-threshold 
 polylua targets
 polylua dap [--host ADDRESS] [--port PORT]
 polylua rocks path [--target ID] [--rocks-tree DIR]
+polylua rocks install <file.all.rock> [--target ID] [--project DIR] [--rocks-tree DIR]
 polylua --version
 polylua --help
 ```
@@ -30,14 +31,14 @@ A target's `lua_rocks_version` is independent of its CLI ID and translator ID. F
 
 The current runner uses process environment variables (`LUA_PATH` and `LUA_CPATH`). That is appropriate for the current one-target-per-process command model. Running multiple incompatible Lua targets concurrently in one process will require adapter-specific per-state package-path configuration rather than mutating process environment variables.
 
-## LuaRocks tree integration
+## LuaRocks tree integration and installation
 
 The runtime discovers trees in this order:
 
 1. Repeated `--rocks-tree DIR` arguments.
 2. The embedded tree for the selected target, when resources include `rocks/<target-id>/...`.
 3. Directories listed in `POLYLUA_ROCKS_TREE` (semicolon-delimited on Windows, colon-delimited on POSIX).
-4. The script directory's `.luarocks` tree.
+4. The project directory's `.luarocks` tree.
 5. The user's `~/.luarocks` tree (or `%USERPROFILE%\\.luarocks` on Windows).
 
 For every tree, the selected target's Lua version is inserted into the conventional Lua module paths. Native-module paths use `native_module_version` when declared, or fall back to the Lua version:
@@ -48,9 +49,21 @@ For every tree, the selected target's Lua version is inserted into the conventio
 
 Existing path values are preserved after the discovered patterns. When no existing value is present, `;;` is appended so the Lua runtime can expand its normal default search path. Run `polylua rocks path --target ID` to inspect the effective paths.
 
-This is runtime tree discovery and module search-path integration. It does not yet invoke the external `luarocks` installer or build rockspecs. LuaRocks supports configurable tree roots and custom Lua/native module directories; this runtime currently uses the conventional per-version tree layout. <https://github.com/luarocks/luarocks/blob/main/docs/config_file_format.md>
+PolyLua includes a small installer for **local LuaRocks pure-Lua `.all.rock` archives**. It does not require the LuaRocks executable or a compiler:
 
-For Lua 5.0, use a compatible LuaRocks toolchain or manually populated tree. Pure-Lua modules still need to be compatible with the selected Lua language/runtime. Native modules must match the selected adapter's Lua C ABI, OS and architecture; a module built for another Lua ABI is not interchangeable.
+```sh
+polylua rocks install ./vendor/dkjson-2.8-1.all.rock
+polylua rocks install ./vendor/dkjson-2.8-1.all.rock --project ./MyProject
+polylua rocks install ./vendor/dkjson-2.8-1.all.rock --rocks-tree ./MyProject/.luarocks
+```
+
+The archive must be a standard ZIP `.all.rock` containing one root `.rockspec`, `rock_manifest`, and Lua files under `lua/`. The installer reads the simple top-level `package` and `version` string assignments from the rockspec; it does not execute the rockspec as Lua. Installed modules go to `share/lua/<target-version>`, and the rockspec and `rock_manifest` go to the conventional `lib/luarocks/rocks-<target-version>/<package>/<version>` metadata directory. ZIP stored and DEFLATE entries are supported, CRCs are checked, and archive paths are validated before writing.
+
+The first installer deliberately rejects non-empty runtime dependency tables, native libraries (`lib/`), command binaries (`bin/`), source rocks (`.src.rock`), and platform-specific binary rocks. It does not fetch manifests, resolve package names, download files, evaluate arbitrary rockspec Lua, compile C modules, or run build hooks. Dependencies must be installed separately, and the user must select a `.all.rock` compatible with the target Lua language/runtime. This is a safe offline first step, not a complete LuaRocks replacement. No PolyLua-specific package or dependency file format is introduced.
+
+The current project runner uses the project `.luarocks` directory by default. `--rocks-tree` selects an explicit installation tree; for repeated values the first tree is the install destination. Project-configured `rocksTrees` remain additional runtime search trees and do not silently change the install destination. `--project` selects the project whose runtime target and local `.luarocks` directory are used.
+
+For Lua 5.0, pure-Lua modules still need to be compatible with Lua 5.0's language/runtime. The `.all.rock` extension indicates a pure-Lua, platform-independent rock; it does not guarantee compatibility with every Lua version. Native modules must match the selected adapter's Lua C ABI, OS and architecture and are not installed by this limited installer.
 
 ## Managed services
 
@@ -96,6 +109,6 @@ At runtime the executable materializes embedded resources below a content-identi
 - `runtime/lua` — existing Lua 5.0 script execution bridge.
 - `runtime/debugger` — DAP endpoint host.
 - `runtime/services` — managed service lifecycle for DAP, future LSP, and other long-running services.
-- `runtime/packages` — target-specific LuaRocks tree discovery and search paths.
+- `runtime/packages` — target-specific LuaRocks tree discovery, search paths and pure-Lua rock installation.
 - `runtime/packaging` — embedded resource catalog and extraction.
-- `runtime/tests` — Catch2 tests for registry, service lifecycle and package paths.
+- `runtime/tests` — Catch2 tests for registry, service lifecycle, package paths and rock installation.

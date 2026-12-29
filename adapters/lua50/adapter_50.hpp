@@ -3,6 +3,9 @@
 #include <core/lua50.hpp>
 #include <asmjit/core.h>
 #include <unordered_map>
+#include <functional>
+#include <mutex>
+
 namespace polylua {
 class Lua50Host final : public ILuaHost
 {
@@ -33,6 +36,14 @@ public:
     const std::string& last_jit_error() const noexcept;
     std::size_t   jit_compilation_count() const noexcept;
 
+    using DebugInstructionCallback = std::function<void(lua50::lua_State*, int)>;
+
+    void set_debug_instruction_callback(DebugInstructionCallback callback);
+
+    bool debug_instruction_callback_enabled() const noexcept;
+
+    void dispatch_debug_instruction(lua50::lua_State* state, int pc);
+
     private:
     lua50::lua_State*                                      L_ = nullptr;
     asmjit::JitRuntime                                     m_runtime;
@@ -54,5 +65,8 @@ public:
 
     std::array<CompiledFunctionCacheEntry, CompiledFunctionCacheCapacity>
         m_compiled_function_cache{};
+
+    mutable std::mutex       m_debug_callback_mutex;
+    DebugInstructionCallback m_debug_instruction_callback;
 };
 }

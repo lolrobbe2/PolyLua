@@ -139,6 +139,14 @@ struct RuntimeShim
 
     // Closure creation
     void (*create_closure)(void*, void*, int dst, int prototype_index, int pc) = nullptr;
+
+    // Debugging checkpoints. The callback runs on the Lua VM thread.
+    // Return non-zero only when execution must unwind because a Lua hook yielded.
+    int (*debug_check)(void* L, void* frame, int current_pc) = nullptr;
+
+    // Set before the VM starts and cleared after the VM has stopped.
+    // Do not modify this field concurrently with generated code.
+    std::uint8_t debug_enabled = 0;
 };
 
 /* this represents a AsmJit compiled lua function */

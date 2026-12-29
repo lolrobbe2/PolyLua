@@ -21,9 +21,12 @@ benchmark_result = sum
 )lua";
 
 inline constexpr std::string_view FunctionCalls = R"lua(
-local function add(a, b)
+local add
+
+add = function(a, b)
     return a + b
 end
+
 local sum = 0
 for i = 1, 500 do
     sum = add(sum, i)
@@ -36,6 +39,7 @@ local values = {}
 for i = 1, 500 do
     values[i] = i
 end
+
 local sum = 0
 for i = 1, 500 do
     sum = sum + values[i]
@@ -58,6 +62,7 @@ local values = {}
 for i = 1, 1000 do
     values[i] = i
 end
+
 local sum = 0
 for pass = 1, 20 do
     for i = 1, 1000 do
@@ -76,9 +81,12 @@ return
 )lua";
 
 inline constexpr std::string_view CallLuaFunction = R"lua(
-local function noop()
+local noop
+
+noop = function()
     return
 end
+
 for i = 1, 1000 do
     noop()
 end
@@ -91,18 +99,23 @@ return
 
 inline constexpr std::string_view OpenUpvalueRead = R"lua(
 local captured = 3
-local function sum(n)
+local sum
+
+sum = function(n)
     local total = 0
     for i = 1, n do
         total = total + captured
     end
     return total
 end
+
 return sum(10000)
 )lua";
 
 inline constexpr std::string_view ClosedUpvalueRead = R"lua(
-local function make_sum(value)
+local make_sum
+
+make_sum = function(value)
     return function(n)
         local total = 0
         for i = 1, n do
@@ -111,24 +124,31 @@ local function make_sum(value)
         return total
     end
 end
+
 local sum = make_sum(3)
 return sum(10000)
 )lua";
 
 inline constexpr std::string_view OpenUpvalueWrite = R"lua(
 local captured = 0
-local function writer()
+local writer
+
+writer = function()
     for i = 1, 10000 do
         captured = i
     end
     return captured
 end
+
 return writer()
 )lua";
 
 inline constexpr std::string_view ClosedUpvalueWrite = R"lua(
-local function make_writer()
+local make_writer
+
+make_writer = function()
     local captured = 0
+
     return function()
         for i = 1, 10000 do
             captured = i
@@ -136,12 +156,15 @@ local function make_writer()
         return captured
     end
 end
+
 local writer = make_writer()
 return writer()
 )lua";
 
 inline constexpr std::string_view Test = R"lua(
-local function exercise(flag, n)
+local exercise
+
+exercise = function(flag, n)
     local total = 0
     for i = 1, n do
         if flag then
@@ -152,45 +175,73 @@ local function exercise(flag, n)
     end
     return total
 end
+
 return exercise(true, 10000) + exercise(false, 10000)
 )lua";
 
 inline constexpr std::string_view NumericCompareRegisters = R"lua(
-local function compare(a, b, n)
+local compare
+
+compare = function(a, b, n)
     local total = 0
     for i = 1, n do
-        if a == b then total = total + 1 end
-        if a < b then total = total + 1 end
-        if a <= b then total = total + 1 end
+        if a == b then
+            total = total + 1
+        end
+        if a < b then
+            total = total + 1
+        end
+        if a <= b then
+            total = total + 1
+        end
     end
     return total
 end
+
 return compare(10, 20, 10000)
 )lua";
 
 inline constexpr std::string_view NumericCompareConstant = R"lua(
-local function compare(value, n)
+local compare
+
+compare = function(value, n)
     local total = 0
     for i = 1, n do
-        if value == 10 then total = total + 1 end
-        if value < 20 then total = total + 1 end
-        if value <= 10 then total = total + 1 end
+        if value == 10 then
+            total = total + 1
+        end
+        if value < 20 then
+            total = total + 1
+        end
+        if value <= 10 then
+            total = total + 1
+        end
     end
     return total
 end
+
 return compare(10, 10000)
 )lua";
 
 inline constexpr std::string_view StringCompare = R"lua(
-local function compare(a, b, n)
+local compare
+
+compare = function(a, b, n)
     local total = 0
     for i = 1, n do
-        if a == b then total = total + 1 end
-        if a < b then total = total + 1 end
-        if a <= b then total = total + 1 end
+        if a == b then
+            total = total + 1
+        end
+        if a < b then
+            total = total + 1
+        end
+        if a <= b then
+            total = total + 1
+        end
     end
     return total
 end
+
 return compare("alpha", "beta", 10000)
 )lua";
 

@@ -7,7 +7,7 @@ io.writefile("third_party/catch2_config/catch2/catch_user_config.hpp", [[
 ]])
 
 workspace "PolyLua"
-    configurations { "Debug", "Release" }
+    configurations { "Debug", "Release", "Sanitize" }
     architecture "x86_64"
     language "C++"
     cppdialect "C++20"
@@ -22,7 +22,29 @@ workspace "PolyLua"
 
     filter "configurations:Release"
         optimize "Speed"
+        -- Optimized build with runtime sanitizers.
+    filter "configurations:Sanitize"
+        symbols "On"
+        optimize "Speed"
+        defines { "POLYLUA_SANITIZER_BUILD" }
 
+    -- MSVC: AddressSanitizer.
+    filter { "configurations:Sanitize", "toolset:msc" }
+        buildoptions {
+            "/fsanitize=address"
+        }
+
+    -- GCC / Clang: AddressSanitizer + UndefinedBehaviorSanitizer.
+    filter { "configurations:Sanitize", "toolset:gcc or clang" }
+        buildoptions {
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer"
+        }
+        linkoptions {
+            "-fsanitize=address,undefined"
+        }
+
+    filter {}
     -- Package Release executables without depending on the MSVC redistributable.
     -- This is workspace-wide so all linked static libraries use the same CRT.
     filter { "system:windows", "configurations:Release" }

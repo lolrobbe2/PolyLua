@@ -3,6 +3,7 @@
 #include "../cli/command_line.hpp"
 #include "../packaging/embedded_resources.hpp"
 #include "../packages/luarocks_environment.hpp"
+#include "../packages/rock_installer.hpp"
 #include "../project/project_discovery.hpp"
 #include "../services/dap_runtime_service.hpp"
 #include "../services/service_manager.hpp"
@@ -13,9 +14,9 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <optional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,9 +24,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-    #include <cstdlib>
-#else
+#if !defined(_WIN32)
     #include <cerrno>
 #endif
 
@@ -245,6 +244,46 @@ void apply_project_source_paths(
         std::cerr);
 }
 
+[[nodiscard]] int install_rock(
+    const cli::CommandLineOptions& options,
+    const targets::RuntimeTargetRegistry& registry)
+{
+    const std::filesystem::path discovery_start = options.project_directory.empty()
+        ? std::filesystem::current_path()
+        : absolute_normalized(options.project_directory);
+
+    const std::optional<project::LoadedProject> loaded_project =
+        project::ProjectLoader::load(discovery_start);
+
+    std::string target_id = options.target_id;
+    std::filesystem::path project_directory = discovery_start;
+
+    if (loaded_project.has_value())
+    {
+        project_directory = loaded_project->location.root_directory;
+        if (!options.target_explicit)
+            target_id = loaded_project->config.runtime_target;
+    }
+
+    const targets::IRuntimeTarget& target = require_target(registry, target_id);
+
+    // Search trees configured by the project remain search paths. Installation
+    // goes to the project-local tree unless the user explicitly selects a tree.
+    const std::filesystem::path installation_tree = options.rocks_trees.empty()
+        ? project_directory / ".luarocks"
+        : options.rocks_trees.front();
+
+    const packages::RockInstallResult result = packages::RockInstaller::install_all_rock(
+        absolute_normalized(options.rock_file),
+        absolute_normalized(installation_tree),
+        target.metadata().lua_rocks_version,
+        target.metadata().lua_module_directory);
+
+    std::cout << "Installed " << result.package << ' ' << result.version
+              << " into " << result.tree.string() << '\n';
+    return 0;
+}
+
 [[nodiscard]] int run_dap_server(const cli::CommandLineOptions& options)
 {
     services::ServiceManager service_manager;
@@ -329,6 +368,8 @@ int RuntimeApplication::run(int argc, char** argv)
             return run_dap_server(options);
         case cli::Command::RocksPath:
             return print_rocks_paths(options, registry);
+        case cli::Command::RocksInstall:
+            return install_rock(options, registry);
         case cli::Command::Targets:
             return print_targets(registry);
         }

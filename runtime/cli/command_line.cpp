@@ -84,16 +84,43 @@ CommandLineOptions parse_command_line(int argc, char** argv)
     }
     else if (command == "rocks")
     {
-        if (argument_at(argc, argv, 2) != "path")
-            throw std::invalid_argument("Usage: polylua rocks path [--target ID] [--rocks-tree DIR]");
-        options.command = Command::RocksPath;
+        const std::string_view subcommand = argument_at(argc, argv, 2);
+        if (subcommand == "path")
+        {
+            options.command = Command::RocksPath;
+        }
+        else if (subcommand == "install")
+        {
+            options.command = Command::RocksInstall;
+            const std::string_view rock_file = argument_at(argc, argv, 3);
+            if (is_help(rock_file))
+            {
+                options.command = Command::Help;
+                return options;
+            }
+            if (rock_file.empty() || rock_file.starts_with("--"))
+                throw std::invalid_argument(
+                    "Usage: polylua rocks install <file.all.rock> [--target ID] "
+                    "[--project DIR] [--rocks-tree DIR]");
+            options.rock_file = std::filesystem::path(rock_file);
+        }
+        else
+        {
+            throw std::invalid_argument(
+                "Usage: polylua rocks path [--target ID] [--rocks-tree DIR]\n"
+                "   or: polylua rocks install <file.all.rock> [--target ID] "
+                "[--project DIR] [--rocks-tree DIR]");
+        }
     }
     else
     {
         throw std::invalid_argument("Unknown command: " + std::string(command));
     }
 
-    const int first_option = options.command == Command::RocksPath ? 3 : 2;
+    const int first_option = options.command == Command::RocksPath
+        ? 3
+        : options.command == Command::RocksInstall ? 4 : 2;
+
     for (int index = first_option; index < argc; ++index)
     {
         const std::string_view argument = argument_at(argc, argv, index);
@@ -104,17 +131,20 @@ CommandLineOptions parse_command_line(int argc, char** argv)
         }
 
         if (argument == "--target" &&
-            (options.command == Command::Run || options.command == Command::RocksPath))
+            (options.command == Command::Run || options.command == Command::RocksPath ||
+             options.command == Command::RocksInstall))
         {
             options.target_id = require_value(argc, argv, index, argument);
             options.target_explicit = true;
         }
-        else if (argument == "--project" && options.command == Command::Run)
+        else if (argument == "--project" &&
+                 (options.command == Command::Run || options.command == Command::RocksInstall))
         {
             options.project_directory = require_value(argc, argv, index, argument);
         }
         else if (argument == "--rocks-tree" &&
-                 (options.command == Command::Run || options.command == Command::RocksPath))
+                 (options.command == Command::Run || options.command == Command::RocksPath ||
+                  options.command == Command::RocksInstall))
         {
             options.rocks_trees.emplace_back(require_value(argc, argv, index, argument));
         }
@@ -165,13 +195,14 @@ void print_help()
         << "  polylua targets\n"
         << "  polylua dap [--host ADDRESS] [--port PORT]\n"
         << "  polylua rocks path [--target ID] [--rocks-tree DIR]\n"
+        << "  polylua rocks install <file.all.rock> [--target ID] [--project DIR] [--rocks-tree DIR]\n"
         << "  polylua --version\n"
         << "  polylua --help\n\n"
         << "Commands:\n"
         << "  run       Run a script or discover a PolyLua project in the current directory.\n"
         << "  targets   List available adapter/translator combinations.\n"
         << "  dap       Start the Debug Adapter Protocol TCP endpoint.\n"
-        << "  rocks     Show LuaRocks search paths for a selected target.\n\n"
+        << "  rocks     Inspect LuaRocks paths or install a local pure-Lua .all.rock.\n\n"
         << "Options:\n"
         << "  --project DIR       Select a project directory explicitly.\n"
         << "  --target ID         Override the project's runtime target.\n"

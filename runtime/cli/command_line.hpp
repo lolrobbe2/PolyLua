@@ -14,6 +14,7 @@ enum class Command
     Run,
     Dap,
     RocksPath,
+    RocksInstall,
     Targets
 };
 
@@ -21,6 +22,7 @@ struct CommandLineOptions final
 {
     Command command = Command::Help;
     std::filesystem::path script_path;
+    std::filesystem::path rock_file;
     std::filesystem::path project_directory;
     std::vector<std::filesystem::path> rocks_trees;
 

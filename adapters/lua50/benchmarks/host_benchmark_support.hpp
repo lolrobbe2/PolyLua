@@ -44,8 +44,8 @@ public:
         if (L_ == nullptr)
             return;
 
-        lua50::lua_pushcclosure(L_, &benchmark_noop, 0);
-        lua_setglobal(L_, "__polylua_bench_noop");
+        //lua50::lua_pushcclosure(L_, &benchmark_noop, 0);
+        //lua_setglobal(L_, "__polylua_bench_noop");
 
         base_top_ = lua50::lua_gettop(L_);
 
@@ -53,7 +53,7 @@ public:
             L_,
             source.data(),
             source.size(),
-            "=polylua-benchmark");
+            "polylua-benchmark");
 
         if (status != 0)
         {
@@ -103,11 +103,9 @@ public:
 
         return true;
     }
-
     [[nodiscard]] std::size_t jit_compilation_count() const noexcept
     {
-        const Lua50Host* host50 =
-            dynamic_cast<const Lua50Host*>(host_.get());
+        const Lua50Host* host50 = L_ != nullptr ? Lua50Host::from_state(L_) : nullptr;
 
         return host50 != nullptr ? host50->jit_compilation_count() : 0;
     }

@@ -1037,9 +1037,52 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         for (size_t i = 0; i <= chunk.code.size(); ++i)
             labels.push_back(cc.new_label());
 
+        Label yielded = cc.new_label();
+
         for (size_t pc = 0; pc < chunk.code.size(); ++pc) {
             LuaX86Emitter(cc).bind(labels[pc]);
 
+
+            // Only enter the checkpoint when a debugger is attached or Lua has
+            // line/count hooks installed. The common no-debugger path stays native.
+            #pragma region DEBUG_CHECK
+            Label skip_debug_check   = cc.new_label();
+            Label invoke_debug_check = cc.new_label();
+
+            x86::Gp debug_enabled = cc.new_gp32();
+
+            cc.movzx(debug_enabled, x86::byte_ptr(shim, static_cast<int32_t>(
+                                                            offsetof(RuntimeShim, debug_enabled))));
+
+            LuaX86Emitter(cc).branch_if_not_zero(debug_enabled, invoke_debug_check);
+
+            // L can be null in translator fallback tests. Do not dereference it.
+            LuaX86Emitter(cc).branch_if_zero(L, skip_debug_check);
+
+            x86::Gp lua_hookmask = cc.new_gp32();
+
+            cc.movzx(lua_hookmask,
+                     x86::byte_ptr(L, static_cast<int32_t>(offsetof(lua50::lua_State, hookmask))));
+
+            cc.and_(lua_hookmask, Imm(static_cast<int32_t>(LUA_MASKLINE | LUA_MASKCOUNT)));
+
+            LuaX86Emitter(cc).branch_if_zero(lua_hookmask, skip_debug_check);
+
+            LuaX86Emitter(cc).bind(invoke_debug_check);
+
+            InvokeNode* debug_invoke = nullptr;
+
+            POLYLUA_EMIT(emit_runtime_call(cc, L, shim, ci, offsetof(RuntimeShim, debug_check),
+                                           FuncSignature::build<int, void*, void*, int>(),
+                                           debug_invoke, Imm(static_cast<int>(pc))));
+
+            x86::Gp debug_status = cc.new_gp32();
+            debug_invoke->set_ret(0, debug_status);
+
+            LuaX86Emitter(cc).branch_if_not_zero(debug_status, yielded);
+
+            LuaX86Emitter(cc).bind(skip_debug_check);
+            #pragma endregion
             const lua50::Instruction inst = chunk.code[pc];
             const lua50::OpCode      op   = lua50::get_opcode(inst);
 
@@ -2059,6 +2102,9 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
         }
 
         LuaX86Emitter(cc).bind(labels[chunk.code.size()]);
+        cc.xor_(x86::eax, x86::eax);
+        cc.ret();
+        LuaX86Emitter(cc).bind(yielded);
         cc.xor_(x86::eax, x86::eax);
         cc.ret();
         cc.end_func();

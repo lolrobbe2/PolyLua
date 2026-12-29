@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -40,4 +41,28 @@ TEST_CASE("rocks path command selects the matching target profile")
 
     CHECK(options.command == polylua::runtime::cli::Command::RocksPath);
     CHECK(options.target_id == "lua54-jit");
+}
+
+TEST_CASE("rocks install accepts a local all.rock and project-local tree options")
+{
+    const auto options = parse({
+        "polylua", "rocks", "install", "vendor/tiny-1.0-1.all.rock",
+        "--target", "lua50-x64", "--project", "./sample",
+        "--rocks-tree", "./sample/.luarocks"
+    });
+
+    CHECK(options.command == polylua::runtime::cli::Command::RocksInstall);
+    CHECK(options.rock_file == "vendor/tiny-1.0-1.all.rock");
+    CHECK(options.target_id == "lua50-x64");
+    CHECK(options.target_explicit);
+    CHECK(options.project_directory == "./sample");
+    REQUIRE(options.rocks_trees.size() == 1);
+    CHECK(options.rocks_trees.front() == "./sample/.luarocks");
+}
+
+TEST_CASE("rocks install requires an archive path")
+{
+    CHECK_THROWS_AS(
+        parse({"polylua", "rocks", "install"}),
+        std::invalid_argument);
 }

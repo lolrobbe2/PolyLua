@@ -710,6 +710,39 @@ void update_jit_pc(lua50::lua_State* L, int next_pc)
         *ci->u.l.pc = saved_pc;
 }
 
+int jit_debug_checkpoint(void* state, void* frame, int current_pc)
+{
+    (void)frame;
+
+    lua50::lua_State* L = static_cast<lua50::lua_State*>(state);
+    if (L == nullptr || L->ci == nullptr || L->base == nullptr)
+        return 0;
+
+    // Publish the next instruction before calling any hook or debugger code.
+    // Lua's debug API uses this PC to determine the active source line.
+    update_jit_pc(L, current_pc + 1);
+
+    // Keep Lua 5.0's original line/count-hook semantics for JIT frames.
+    if ((L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT)) != 0 &&
+        (--L->hookcount == 0 || (L->hookmask & LUA_MASKLINE) != 0)) {
+        lua50::traceexec(L);
+
+        // Match the interpreter's resume position if a Lua hook yielded.
+        if ((L->ci->state & CI_YIELD) != 0) {
+            lua50::LClosure* closure = &clvalue(L->base - 1)->l;
+            L->ci->u.l.savedpc       = closure->p->code + current_pc;
+            L->ci->state             = CI_YIELD | CI_SAVEDPC;
+            return 1;
+        }
+    }
+
+    polylua::Lua50Host* host = polylua::Lua50Host::from_state(L);
+    if (host != nullptr && host->debug_instruction_callback_enabled())
+        host->dispatch_debug_instruction(L, current_pc);
+
+    return 0;
+}
+
 // ------------------------------------------------------------
 // Save program counter
 // ------------------------------------------------------------
@@ -771,13 +804,11 @@ int jit_call(void* state, void* frame, int base, int b, int c, int next_pc)
         polylua::Lua50Host*    host     = nullptr;
         polylua::CompiledLuaFn compiled = nullptr;
 
-        if (L->hookmask == 0) {
-            host = polylua::Lua50Host::from_state(L);
+        host = polylua::Lua50Host::from_state(L);
 
-            if (host != nullptr) {
-                lua50::LClosure* closure = &clvalue(L->base - 1)->l;
-                compiled                 = host->find_compiled_function(closure->p);
-            }
+        if (host != nullptr) {
+            lua50::LClosure* closure = &clvalue(L->base - 1)->l;
+            compiled                 = host->find_compiled_function(closure->p);
         }
 
         if (compiled != nullptr) {
@@ -785,6 +816,9 @@ int jit_call(void* state, void* frame, int base, int b, int c, int next_pc)
 
             L->ci->u.l.pc = &pc;
             L->ci->state  = CI_HASFRAME;
+
+            if (L->hookmask & LUA_MASKCALL)
+                lua50::luaD_callhook(L, LUA_HOOKCALL, -1);
 
             const RuntimeShim& shim = host->runtime_shim();
 
@@ -999,6 +1033,9 @@ RuntimeShim make_lua50_runtime_shim()
     // Other operations.
     shim.set_list       = &lua50::jit_set_list;
     shim.create_closure = &lua50::jit_create_closure;
+
+    shim.debug_check = &jit_debug_checkpoint;
+shim.debug_enabled = 0;
 
     return shim;
 }
@@ -1404,6 +1441,33 @@ const std::string& Lua50Host::last_jit_error() const noexcept
 {
     return m_last_jit_error;
 }
+
+void Lua50Host::set_debug_instruction_callback(DebugInstructionCallback callback)
+{
+    std::lock_guard<std::mutex> lock(m_debug_callback_mutex);
+
+    m_debug_instruction_callback = std::move(callback);
+    m_shim.debug_enabled         = m_debug_instruction_callback ? std::uint8_t{1} : std::uint8_t{0};
+}
+
+bool Lua50Host::debug_instruction_callback_enabled() const noexcept
+{
+    return m_shim.debug_enabled != 0;
+}
+
+void Lua50Host::dispatch_debug_instruction(lua50::lua_State* state, int pc)
+{
+    DebugInstructionCallback callback;
+
+    {
+        std::lock_guard<std::mutex> lock(m_debug_callback_mutex);
+        callback = m_debug_instruction_callback;
+    }
+
+    if (callback)
+        callback(state, pc);
+}
+
 } // namespace polylua
 
 // ============================================================
@@ -1417,6 +1481,8 @@ StkId luaV_execute(lua_State* L)
     LClosure*          cl;
     TObject*           k;
     const Instruction* pc;
+
+    polylua::Lua50Host* host = nullptr;
 
     // True only when entering a new Lua function.
     int entering_new_function = 0;
@@ -1455,8 +1521,9 @@ frameentry:
     // JIT DISPATCH
     // ========================================================
 
-    if (entering_new_function && L->hookmask == 0 && pc == cl->p->code) {
-        polylua::Lua50Host* host = polylua::Lua50Host::from_state(L);
+    host = polylua::Lua50Host::from_state(L);
+
+    if (entering_new_function && pc == cl->p->code) {
 
         if (host != nullptr) {
             polylua::CompiledLuaFn compiled = host->on_function_entry(L, cl->p);
@@ -1469,7 +1536,7 @@ frameentry:
                                                                  static_cast<void*>(L->ci)));
 
                 if (first_result == nullptr) {
-                    if (L->ci->state == (CI_C | CI_YIELD))
+                    if ((L->ci->state & CI_YIELD) != 0)
                         return nullptr;
 
                     luaG_runerror(L, "JIT function returned a null result pointer");
@@ -1527,6 +1594,12 @@ frameentry:
                 L->ci->state       = CI_YIELD | CI_SAVEDPC;
 
                 return nullptr;
+            }
+
+            if (host != nullptr && host->debug_instruction_callback_enabled()) {
+                const int current_pc = static_cast<int>((pc - 1) - cl->p->code);
+
+                host->dispatch_debug_instruction(L, current_pc);
             }
         }
 
