@@ -1045,18 +1045,22 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
 
             // Only enter the checkpoint when a debugger is attached or Lua has
             // line/count hooks installed. The common no-debugger path stays native.
-            #pragma region DEBUG_CHECK
+#pragma region DEBUG_CHECK
+
             Label skip_debug_check   = cc.new_label();
             Label invoke_debug_check = cc.new_label();
 
             x86::Gp debug_enabled = cc.new_gp32();
+
+            // The shim may be null in translator fallback/test invocations.
+            LuaX86Emitter(cc).branch_if_zero(shim, skip_debug_check);
 
             cc.movzx(debug_enabled, x86::byte_ptr(shim, static_cast<int32_t>(
                                                             offsetof(RuntimeShim, debug_enabled))));
 
             LuaX86Emitter(cc).branch_if_not_zero(debug_enabled, invoke_debug_check);
 
-            // L can be null in translator fallback tests. Do not dereference it.
+            // Preserve Lua's own line/count hooks even when the debugger is disabled.
             LuaX86Emitter(cc).branch_if_zero(L, skip_debug_check);
 
             x86::Gp lua_hookmask = cc.new_gp32();
@@ -1082,7 +1086,9 @@ CompiledLuaFn Lua50X64Translator::compile_jit(const BytecodeChunk& chunk, std::s
             LuaX86Emitter(cc).branch_if_not_zero(debug_status, yielded);
 
             LuaX86Emitter(cc).bind(skip_debug_check);
-            #pragma endregion
+
+#pragma endregion
+
             const lua50::Instruction inst = chunk.code[pc];
             const lua50::OpCode      op   = lua50::get_opcode(inst);
 

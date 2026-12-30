@@ -57,6 +57,21 @@ int LuaScriptRunner::run_file(
         return 4;
     }
 
+
+    if (options.debug_instruction_callback) {
+        polylua::Lua50Host* const debug_host = dynamic_cast<polylua::Lua50Host*>(host.get());
+
+        if (debug_host == nullptr) {
+            error << "Debug callbacks are only supported by the Lua 5.0 host.\n";
+            return 3;
+        }
+
+        debug_host->set_debug_instruction_callback([callback = options.debug_instruction_callback](
+                                                       polylua::lua50::lua_State* state, int pc) {
+            callback(static_cast<void*>(state), pc);
+        });
+    }
+
     const int chunk_status = polylua::lua50::lua_pcall(state, 0, 0, 0);
     if (chunk_status != 0)
     {

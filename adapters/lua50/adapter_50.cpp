@@ -1076,7 +1076,7 @@ Lua50Host::Lua50Host(uint32_t threshold, TargetArch arch)
            m_shim.get_global && m_shim.set_global && m_shim.get_table && m_shim.set_table &&
            m_shim.new_table && m_shim.self && m_shim.concat && m_shim.call && m_shim.tail_call &&
            m_shim.ret && m_shim.save_pc && m_shim.for_loop && m_shim.tfor_loop &&
-           m_shim.tfor_prep && m_shim.set_list && m_shim.create_closure &&
+           m_shim.tfor_prep && m_shim.set_list && m_shim.create_closure && m_shim.debug_check &&
            "Lua 5.0 RuntimeShim contains null callbacks");
 
     p_translator = create_translator(LuaVersion::Lua50, m_runtime, arch);
@@ -1586,22 +1586,29 @@ frameentry:
         StkId ra;
 
         if ((L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT)) &&
-            (--L->hookcount == 0 || L->hookmask & LUA_MASKLINE)) {
-            traceexec(L);
+    (--L->hookcount == 0 || (L->hookmask & LUA_MASKLINE)))
+{
+    traceexec(L);
 
-            if (L->ci->state & CI_YIELD) {
-                L->ci->u.l.savedpc = pc - 1;
-                L->ci->state       = CI_YIELD | CI_SAVEDPC;
+    if (L->ci->state & CI_YIELD)
+    {
+        L->ci->u.l.savedpc = pc - 1;
+        L->ci->state = CI_YIELD | CI_SAVEDPC;
 
-                return nullptr;
-            }
+        return nullptr;
+    }
+}
 
-            if (host != nullptr && host->debug_instruction_callback_enabled()) {
-                const int current_pc = static_cast<int>((pc - 1) - cl->p->code);
+// Debugger instrumentation is independent of Lua's own hook mask.
+// The debugger must still receive checkpoints when the script has not
+// installed debug.sethook().
+if (host != nullptr && host->debug_instruction_callback_enabled())
+{
+    const int current_pc =
+        static_cast<int>((pc - 1) - cl->p->code);
 
-                host->dispatch_debug_instruction(L, current_pc);
-            }
-        }
+    host->dispatch_debug_instruction(L, current_pc);
+}
 
         // Several calls may realloc the stack and invalidate ra.
         base = L->base;
